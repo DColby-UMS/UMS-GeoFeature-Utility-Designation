@@ -1,0 +1,178 @@
+---
+name: Designation Android test build
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - triplet: 'arm64-android'
+            qt_arch: 'android_arm64_v8a'
+            all_files_access: 'OFF'
+            artifact_name: 'android-arm64'
+
+    steps:
+      - name: 🐣 Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          submodules: recursive
+
+      - name: Standalone protocol tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -I src/core/utilitydesignation test_capture.cpp -o /tmp/designation-test
+          /tmp/designation-test
+
+      - name: 🌾 Prepare variables
+        id: vars
+        shell: bash
+        run: |
+          NDK_VERSION=29.0.14206865
+          echo "JAVA_HOME=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
+          echo "ANDROID_BUILD_TOOLS_VERSION=35.0.1" >> $GITHUB_ENV
+          echo "ANDROID_NDK_VERSION=${NDK_VERSION}" >> $GITHUB_ENV
+          echo "ANDROID_NDK=/usr/local/lib/android/sdk/ndk/${NDK_VERSION}" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=/usr/local/lib/android/sdk/ndk/${NDK_VERSION}" >> $GITHUB_ENV
+          echo "ANDROID_NDK_ROOT=/usr/local/lib/android/sdk/ndk/${NDK_VERSION}" >> $GITHUB_ENV
+          echo "ndk.dir=/usr/local/lib/android/sdk/ndk/${NDK_VERSION}" >> local.properties
+          ALL_FILES_ACCESS=${{ matrix.all_files_access }} ./scripts/ci/env_gh.sh
+
+          BUILD_ROOT="/home/runner"
+          echo "BUILD_ROOT=${BUILD_ROOT}" >> $GITHUB_ENV
+          echo "BUILD_TYPE=Release" >> $GITHUB_ENV
+          echo "CMAKE_BUILD_DIR=${BUILD_ROOT}/builddir" >> $GITHUB_ENV
+
+      - name: Install Android SDK components
+        run: sdkmanager "ndk;$ANDROID_NDK_VERSION" "build-tools;$ANDROID_BUILD_TOOLS_VERSION"
+
+      - name: 💎 Setup ruby
+        uses: ruby/setup-ruby@v1.343.0
+        with:
+          ruby-version: '3.4' # Not needed with a .ruby-version file
+          bundler-cache: true # runs 'bundle install' and caches installed gems automatically
+
+      - name: 🪟 Setup .NET
+        uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: 8.0.x
+
+      - name: 🐵 Install Mono
+        run: |
+          sudo apt install ca-certificates gnupg
+          sudo gpg --homedir /tmp --no-default-keyring --keyring gnupg-ring:/usr/share/keyrings/mono-official-archive-keyring.gpg --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys 3FA7E0328081BFF6A14DA29AA6A19B38D3D831EF
+          sudo chmod +r /usr/share/keyrings/mono-official-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/mono-official-archive-keyring.gpg] https://download.mono-project.com/repo/ubuntu stable-focal main" | sudo tee /etc/apt/sources.list.d/mono-official-stable.list
+          sudo apt update
+          sudo apt install mono-devel ca-certificates-mono
+
+      - name: 🐩 Install CMake and Ninja
+        uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: 3.29.0
+
+      - name: 🔨 Prepare build env
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gperf autopoint '^libxcb.*-dev' libxrandr-dev libx11-xcb-dev libsm-dev libegl1-mesa-dev libglu1-mesa-dev libxrender-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-dev autoconf-archive libgstreamer-gl1.0-0 libgstreamer-plugins-base1.0-0 libfuse2 libcups2-dev nasm libltdl-dev libbluetooth-dev
+          wget https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-linux-x86_64.sh -O /tmp/cmakeinstall.sh
+          chmod +x /tmp/cmakeinstall.sh
+          sudo /tmp/cmakeinstall.sh --prefix=/usr/local --exclude-subdir
+          rm /tmp/cmakeinstall.sh
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Resolve Sentry NDK
+        run: |
+          gradle -p platform/android/sentry-bootstrap \
+            --no-daemon extractSentryNdk
+
+      - name: 🌱 Install dependencies and generate project files
+        env:
+          WORKSPACE: ${{ github.workspace }}
+          CI_TAG: v4.4.1
+          CACHE_TOKEN: ${{ secrets.QFIELD_NUGET_TOKEN }}
+          CACHE_USER: ${{ vars.QFIELD_NUGET_USER }}
+        run: |
+          TRIPLET=${{ matrix.triplet }} ALL_FILES_ACCESS=${{ matrix.all_files_access }} source ./scripts/version_number.sh
+          TRIPLET=${{ matrix.triplet }} ALL_FILES_ACCESS=${{ matrix.all_files_access }} source ./scripts/ci/generate-version-details.sh
+
+          SIGN_BUILD=OFF
+
+          cmake -S "${{ github.workspace }}" \
+                -B "${CMAKE_BUILD_DIR}" \
+                -G Ninja \
+                -D CMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+                -D ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT} \
+                -D ANDROID_NDK_VERSION="${ANDROID_NDK_VERSION}" \
+                -D ANDROID_BUILD_TOOLS_VERSION="${ANDROID_BUILD_TOOLS_VERSION}" \
+                -D VCPKG_TARGET_TRIPLET="${{ matrix.triplet }}" \
+                -D VCPKG_HOST_TRIPLET="x64-linux" \
+                -D WITH_ALL_FILES_ACCESS="${{ matrix.all_files_access }}" \
+                -D WITH_SPIX=OFF \
+                -D APP_VERSION="${APP_VERSION}" \
+                -D APK_VERSION_CODE="${APK_VERSION_CODE}" \
+                -D APP_VERSION_STR="${APP_VERSION_STR}" \
+                -D APP_PACKAGE_NAME="qfield_designation_test" \
+                -D APP_ICON="${APP_ICON}" \
+                -D APP_NAME="QField Designation Test" \
+                -D NUGET_USERNAME="${CACHE_USER:-opengisch}" \
+                -D NUGET_TOKEN="${CACHE_TOKEN}" \
+                -D SENTRY_DSN="" \
+                -D SENTRY_ENV="${APP_ENV}" \
+                -D SENTRY_IMPORT_PREFIX=/tmp/sentry-android-ndk/jni \
+                -D QT_ANDROID_SIGN_AAB=${SIGN_BUILD} \
+                -D QT_ANDROID_SIGN_APK=${SIGN_BUILD} \
+                -D VCPKG_INSTALL_OPTIONS="--allow-unsupported;--x-abi-tools-use-exact-versions"
+
+      - name: 📑 Upload Dep Build Logs
+        uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: build-logs-${{ matrix.triplet }}
+          path: |
+            ${{ env.CMAKE_BUILD_DIR }}/**/*.log
+
+      - name: 🌋 Build
+        run: |
+          cmake --build "${{ env.CMAKE_BUILD_DIR }}" --target qfield --config ${{ env.BUILD_TYPE }}
+
+      - name: Package test APK
+        run: |
+          cmake --build "${CMAKE_BUILD_DIR}" --target bundle --config Release
+          find "${CMAKE_BUILD_DIR}" -name '*.apk' -print
+          tools_dir="$ANDROID_SDK_ROOT/build-tools/$ANDROID_BUILD_TOOLS_VERSION"
+          mkdir -p "$RUNNER_TEMP/designation-apk"
+          apk=$(find "$CMAKE_BUILD_DIR/src/app/android-build/build/outputs/apk" -name '*.apk' -type f | head -n 1)
+          test -n "$apk"
+          out="$RUNNER_TEMP/designation-apk/QField-Designation-Test.apk"
+          if "$tools_dir/apksigner" verify "$apk"; then
+            cp "$apk" "$out"
+          else
+            keytool -genkeypair -keystore "$RUNNER_TEMP/test.jks" -storepass android -keypass android -alias test -keyalg RSA -keysize 2048 -validity 365 -dname 'CN=Designation Test'
+            "$tools_dir/zipalign" -P 16 -f 4 "$apk" "$RUNNER_TEMP/aligned.apk"
+            "$tools_dir/apksigner" sign --ks "$RUNNER_TEMP/test.jks" --ks-pass pass:android --key-pass pass:android --out "$out" "$RUNNER_TEMP/aligned.apk"
+          fi
+          "$tools_dir/apksigner" verify "$out"
+          "$tools_dir/aapt" dump badging "$out" > "$RUNNER_TEMP/designation-apk/badging.txt"
+          grep -F "package: name='ch.opengis.qfield_designation_test'" "$RUNNER_TEMP/designation-apk/badging.txt"
+          grep -F "arm64-v8a" "$RUNNER_TEMP/designation-apk/badging.txt"
+      - name: Upload test APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: designation-arm64-apk
+          path: ${{ runner.temp }}/designation-apk/
+          if-no-files-found: error

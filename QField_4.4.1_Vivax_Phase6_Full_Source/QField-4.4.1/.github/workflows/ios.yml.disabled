@@ -1,0 +1,221 @@
+---
+name: 🍏 iOS
+
+on:
+  push:
+    branches:
+      - master
+      - release-**
+  pull_request:
+  release:
+    types: ['published']
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+
+jobs:
+  build:
+    name: build (ios)
+    runs-on: blacksmith-6vcpu-macos-27
+    env:
+      DEPLOYMENT_TARGET: '17.0'
+      BUILD_TYPE: 'Release'
+      TRIPLET: 'arm64-ios'
+      IOS_SDK: '27'
+
+    steps:
+      - name: 🐣 Checkout
+        uses: actions/checkout@v7.0.1
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        with:
+          submodules: recursive
+
+      - name: 🌾 Prepare variables
+        id: vars
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        run: |
+          ./scripts/ci/env_gh.sh
+
+      - name: ⛓️ Setup SSH
+        uses: webfactory/ssh-agent@v0.10.0
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        with:
+          ssh-private-key: ${{ secrets.SSH_KEY_DEPLOYMENT_CERTIFICATES }}
+
+      - name: 💎 Setup ruby
+        uses: ruby/setup-ruby@v1.343.0
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        with:
+          ruby-version: '3.4' # Not needed with a .ruby-version file
+          bundler-cache: true # runs 'bundle install' and caches installed gems automatically
+
+      - name: 🍭 Setup XCode
+        uses: maxim-lobanov/setup-xcode@v1.7.0
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        with:
+          xcode-version: ${{ env.IOS_SDK }}
+
+      - name: 🍹 Prepare ios build env
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        run: |
+          xcrun simctl list | grep iOS
+          # xcodebuild -downloadPlatform iOS -buildVersion ${{ env.IOS_SDK }} -architectureVariant universal
+          brew uninstall cmake
+          # Workaround GitHub Actions Python issues
+          brew unlink python && brew link --overwrite python
+          brew install automake bison flex gnu-sed s3cmd gettext autoconf-archive nasm libtool mono
+          echo $(brew --prefix bison)/bin >> $GITHUB_PATH
+          echo $(brew --prefix flex)/bin >> $GITHUB_PATH
+          echo $(brew --prefix s3cmd)/bin >> $GITHUB_PATH
+          echo $(brew --prefix gettext)/bin >> $GITHUB_PATH
+          echo $(brew --prefix autoconf-archive)/bin >> $GITHUB_PATH
+          echo $(brew --prefix libtool)/bin >> $GITHUB_PATH
+
+      - name: 🐩 Install CMake and Ninja
+        uses: lukka/get-cmake@latest
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        with:
+          cmakeVersion: 3.31.6
+
+      - name: 🐍 Setup Python
+        uses: actions/setup-python@v7.1.0
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        with:
+          python-version: '3.12.3'
+
+      - name: 🌱 Install dependencies and generate project files
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        run: |
+          source ./scripts/version_number.sh
+          source ./scripts/ci/generate-version-details.sh
+
+          # Unset ALL Apple platform deployment target env vars injected by Xcode 26+
+          unset IPHONEOS_DEPLOYMENT_TARGET
+          unset MACOSX_DEPLOYMENT_TARGET
+          unset XROS_DEPLOYMENT_TARGET
+          unset TVOS_DEPLOYMENT_TARGET
+          unset WATCHOS_DEPLOYMENT_TARGET
+          unset DRIVERKIT_DEPLOYMENT_TARGET
+
+          cmake -S "${{ github.workspace }}" \
+                -B "/Users/runner/builddir" \
+                -G "Xcode" \
+                -D CMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+                -D VCPKG_TARGET_TRIPLET="${{ env.TRIPLET }}" \
+                -D VCPKG_HOST_TRIPLET="arm64-osx" \
+                -D WITH_VCPKG=ON \
+                -D WITH_SPIX=OFF \
+                -D WITH_BLUETOOTH=ON \
+                -D WITH_SERIALPORT=OFF \
+                -D APP_VERSION="${APP_VERSION}" \
+                -D APK_VERSION_CODE="${APK_VERSION_CODE}" \
+                -D APP_VERSION_STR="${APP_VERSION_STR}" \
+                -D APP_PACKAGE_NAME="${APP_PACKAGE_NAME}" \
+                -D APP_NAME="${APP_NAME}" \
+                -D NUGET_USERNAME=opengisch \
+                -D NUGET_TOKEN=${{ secrets.GITHUB_TOKEN }} \
+                -D SENTRY_DSN=${{ secrets.SENTRY_DSN }} \
+                -D SENTRY_ENV="${APP_ENV}" \
+                -D ENABLE_BITCODE=OFF \
+                -D ENABLE_ARC=ON \
+                -D QT_IOS_TEAM_ID="${{ secrets.IOS_TEAM_ID }}" \
+                -D QT_IOS_CODE_SIGN_IDENTITY="${{ env.IOS_CODE_SIGN_IDENTITY }}" \
+                -D QT_IOS_PROVISIONING_PROFILE_SPECIFIER="${{ env.IOS_PROVISIONING_PROFILE_SPECIFIER }}" \
+                -D QT_IOS_EXPORT_METHOD="${{ env.IOS_EXPORT_METHOD }}" \
+                -D IOS_APP_IDENTIFIER="${{ env.IOS_APP_IDENTIFIER }}" \
+                -D CMAKE_SYSTEM_NAME=iOS \
+                -D CMAKE_SYSTEM_PROCESSOR=aarch64 \
+                -D CMAKE_OSX_DEPLOYMENT_TARGET=${{ env.DEPLOYMENT_TARGET }} \
+                -D CMAKE_XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET=${{ env.DEPLOYMENT_TARGET }} \
+                -D ENABLE_TESTS=OFF \
+                -D CMAKE_CXX_VISIBILITY_PRESET=hidden \
+                -D WITH_CCACHE=OFF \
+                -D VCPKG_INSTALL_OPTIONS="--x-abi-tools-use-exact-versions"
+
+      - name: 🔍 Validate vcpkg dependency deployment targets
+        run: |
+          EXPECTED="${{ env.DEPLOYMENT_TARGET }}"
+          LIB_DIR="/Users/runner/builddir/vcpkg_installed/arm64-ios/lib"
+          FAILED=0
+
+          for lib in "$LIB_DIR"/*.a; do
+            # Extract all object files from the archive and check each one
+            # LC_BUILD_VERSION (modern) or LC_VERSION_MIN_IPHONEOS (legacy)
+            while IFS= read -r line; do
+              VERSION=$(echo "$line" | grep -Eo 'minos [0-9]+\.[0-9]+' | awk '{print $2}')
+              if [[ -n "$VERSION" && "$VERSION" != "$EXPECTED" ]]; then
+                echo "❌ $(basename $lib): deployment target is $VERSION (expected $EXPECTED)"
+                FAILED=1
+              else
+                echo "$(basename $lib): deployment target is $VERSION"
+              fi
+            done < <(otool -l "$lib" 2>/dev/null | grep 'minos')
+          done
+
+          if [[ $FAILED -eq 0 ]]; then
+            echo "✅ All libraries have deployment target $EXPECTED"
+          else
+            exit 1
+          fi
+
+      - name: 📑 Upload Dep Build Logs
+        uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: build-logs-${{ env.TRIPLET }}
+          path: |
+            /Users/runner/builddir/**/*.log
+
+      - name: 🔏 Setup code signing
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        env:
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+        run: |
+          bundle exec fastlane ios setup_signing type:${{ env.IOS_SIGN_TYPE }}  app_identifier:${{ env.IOS_APP_IDENTIFIER }} #  --verbose
+
+      - name: 📦 Package
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: '17.0'
+        run: |
+          cmake --build  /Users/runner/builddir --target bundle --config Release
+
+      - name: 🍺 Deploy
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        env:
+          S3_BUCKET: qfieldapks
+          S3_REGION: ch-dk-2
+          S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY}}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY}}
+        run: |
+          bundle exec fastlane ios upload_s3 ipa:/Users/runner/builddir/qfieldIpa/QField.ipa
+
+      - name: 📦 Upload artifacts
+        uses: actions/upload-artifact@v7
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        with:
+          name: qfield-${{ env.TRIPLET }}-${{ env.DEPLOYMENT_TARGET }}.ipa
+          path: /Users/runner/builddir/qfieldIpa/QField.ipa
+
+      - name: 🚀 Release to TestFlight
+        if: ${{ env.CI_TAG }}
+        env:
+          issuer_id: ${{ secrets.IOS_APPSTORE_ISSUER_ID }}
+          api_key_id: ${{ secrets.IOS_APPSTORE_KEY_ID }}
+          api_private_key: ${{ secrets.IOS_APPSTORE_PRIVATE_KEY }}
+        run: |
+          bundle exec fastlane ios upload_testflight ipa:/Users/runner/builddir/qfieldIpa/QField.ipa
+
+      - name: 📮 Upload debug symbols
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        # if: release or labeled PR
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG_SLUG: opengisch
+          SENTRY_PROJECT_SLUG: qfield
+        run: |
+          bundle exec fastlane run sentry_debug_files_upload path:/Users/runner/builddir

@@ -1,0 +1,80 @@
+diff --git a/src/analysis/CMakeLists.txt b/src/analysis/CMakeLists.txt
+index b1029a01daa..a06a00ea46c 100644
+--- a/src/analysis/CMakeLists.txt
++++ b/src/analysis/CMakeLists.txt
+@@ -49,7 +49,6 @@ set(QGIS_ANALYSIS_SRCS
+   processing/qgsalgorithmaspect.cpp
+   processing/qgsalgorithmassignprojection.cpp
+   processing/qgsalgorithmattributeindex.cpp
+-  processing/qgsalgorithmb3dmtogltf.cpp
+   processing/qgsalgorithmbasicstatistics.cpp
+   processing/qgsalgorithmbatchgeocode.cpp
+   processing/qgsalgorithmbatchnominatimgeocode.cpp
+@@ -174,7 +173,6 @@ set(QGIS_ANALYSIS_SRCS
+   processing/qgsalgorithmfuzzifyraster.cpp
+   processing/qgsalgorithmgenerateelevationprofile.cpp
+   processing/qgsalgorithmgeometrybyexpression.cpp
+-  processing/qgsalgorithmgltftovector.cpp
+   processing/qgsalgorithmgpsbabeltools.cpp
+   processing/qgsalgorithmgrid.cpp
+   processing/qgsalgorithmheatmap.cpp
+@@ -296,7 +294,6 @@ set(QGIS_ANALYSIS_SRCS
+   processing/qgsalgorithmsinglesidedbuffer.cpp
+   processing/qgsalgorithmslope.cpp
+   processing/qgsalgorithmsmooth.cpp
+-  processing/qgsalgorithmsnapgeometries.cpp
+   processing/qgsalgorithmsnaptogrid.cpp
+   processing/qgsalgorithmspatialindex.cpp
+   processing/qgsalgorithmsplitfeaturesbyattributecharacter.cpp
+diff --git a/src/analysis/processing/qgsnativealgorithms.cpp b/src/analysis/processing/qgsnativealgorithms.cpp
+index 461f4377fe0..5c99738f89e 100644
+--- a/src/analysis/processing/qgsnativealgorithms.cpp
++++ b/src/analysis/processing/qgsnativealgorithms.cpp
+@@ -32,7 +32,6 @@
+ #include "qgsalgorithmaspect.h"
+ #include "qgsalgorithmassignprojection.h"
+ #include "qgsalgorithmattributeindex.h"
+-#include "qgsalgorithmb3dmtogltf.h"
+ #include "qgsalgorithmbasicstatistics.h"
+ #include "qgsalgorithmbatchnominatimgeocode.h"
+ #include "qgsalgorithmboundary.h"
+@@ -151,7 +150,6 @@
+ #include "qgsalgorithmfuzzifyraster.h"
+ #include "qgsalgorithmgenerateelevationprofile.h"
+ #include "qgsalgorithmgeometrybyexpression.h"
+-#include "qgsalgorithmgltftovector.h"
+ #include "qgsalgorithmheatmap.h"
+ #include "qgsalgorithmidwinterpolation.h"
+ #include "qgsruntimeprofiler.h"
+@@ -281,7 +279,6 @@ using namespace Qt::StringLiterals;
+ #include "qgsalgorithmsinglesidedbuffer.h"
+ #include "qgsalgorithmslope.h"
+ #include "qgsalgorithmsmooth.h"
+-#include "qgsalgorithmsnapgeometries.h"
+ #include "qgsalgorithmsnaptogrid.h"
+ #include "qgsalgorithmspatialindex.h"
+ #include "qgsalgorithmsplitfeaturesbyattributecharacter.h"
+@@ -396,7 +393,6 @@ void QgsNativeAlgorithms::loadAlgorithms()
+   addAlgorithm( new QgsAspectAlgorithm() );
+   addAlgorithm( new QgsAssignProjectionAlgorithm() );
+   addAlgorithm( new QgsAttributeIndexAlgorithm() );
+-  addAlgorithm( new QgsB3DMToGltfAlgorithm() );
+   addAlgorithm( new QgsBasicStatisticsAlgorithm() );
+   addAlgorithm( new QgsBatchNominatimGeocodeAlgorithm() );
+   addAlgorithm( new QgsBookmarksToLayerAlgorithm() );
+@@ -529,7 +525,6 @@ void QgsNativeAlgorithms::loadAlgorithms()
+   addAlgorithm( new QgsGenerateElevationProfileAlgorithm() );
+   addAlgorithm( new QgsGeometryByExpressionAlgorithm() );
+   addAlgorithm( new QgsGlobalThinPlateSplineAlgorithm() );
+-  addAlgorithm( new QgsGltfToVectorFeaturesAlgorithm() );
+ #if QT_CONFIG( process )
+   addAlgorithm( new QgsConvertGpxFeatureTypeAlgorithm() );
+   addAlgorithm( new QgsConvertGpsDataAlgorithm() );
+@@ -685,7 +680,6 @@ void QgsNativeAlgorithms::loadAlgorithms()
+   addAlgorithm( new QgsSingleSidedBufferAlgorithm() );
+   addAlgorithm( new QgsSlopeAlgorithm() );
+   addAlgorithm( new QgsSmoothAlgorithm() );
+-  addAlgorithm( new QgsSnapGeometriesAlgorithm() );
+   addAlgorithm( new QgsSnapToGridAlgorithm() );
+   addAlgorithm( new QgsSpatialIndexAlgorithm() );
+   addAlgorithm( new QgsSplitFeaturesByAttributeCharacterAlgorithm() );

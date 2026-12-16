@@ -1,0 +1,121 @@
+buildscript {
+    ext {
+        buildToolsVersion = "@ANDROID_BUILD_TOOLS_VERSION@"
+        minSdkVersion = @ANDROID_PLATFORM_INT@
+        compileSdkVersion = @ANDROID_TARGET_PLATFORM@
+        targetSdkVersion = @ANDROID_TARGET_PLATFORM@
+        ndkVersion = '@ANDROID_NDK_VERSION@'
+    }
+
+    repositories {
+        mavenCentral()
+        google()
+    }
+
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.10.1'
+    }
+}
+
+apply plugin: 'com.android.application'
+
+allprojects {
+    repositories {
+        mavenCentral()
+        google()
+    }
+
+    gradle.projectsEvaluated {
+        tasks.withType(JavaCompile) {
+            options.compilerArgs << "-Xlint:deprecation"
+        }
+    }
+}
+
+def outputPathName = "some.apk"
+
+dependencies {
+    implementation fileTree(dir: 'libs', include: ['*.jar'])
+    implementation 'androidx.core:core:1.17.0'
+    implementation 'androidx.documentfile:documentfile:1.0.1'
+}
+
+android {
+    /*******************************************************
+     * The following variables:
+     * - androidBuildToolsVersion,
+     * - androidCompileSdkVersion
+     * - qt5AndroidDir - holds the path to qt android files
+     *                   needed to build any Qt application
+     *                   on Android.
+     *
+     * are defined in gradle.properties file. This file is
+     * updated by QtCreator and androiddeployqt tools.
+     * Changing them manually might break the compilation!
+     *******************************************************/
+
+    ndkVersion = '@ANDROID_NDK_VERSION@'
+    compileSdkVersion = @ANDROID_TARGET_PLATFORM@
+    namespace = 'ch.opengis.@APP_PACKAGE_NAME@'
+
+    sourceSets {
+        main {
+            manifest.srcFile 'AndroidManifest.xml'
+            java.srcDirs = [qt5AndroidDir + '/src', 'src', 'java']
+            aidl.srcDirs = [qt5AndroidDir + '/src', 'src', 'aidl']
+            res.srcDirs = [qt5AndroidDir + '/res', 'res']
+            resources.srcDirs = ['src']
+            renderscript.srcDirs = ['src']
+            assets.srcDirs = ['assets']
+            jniLibs.srcDirs = ['libs']
+       }
+    }
+
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+        dex {
+            useLegacyPackaging = true
+        }
+    }
+
+    lintOptions {
+        abortOnError = false
+        disable 'MissingTranslation'
+    }
+
+    defaultConfig {
+      minSdkVersion = @ANDROID_PLATFORM_INT@
+      targetSdkVersion = @ANDROID_TARGET_PLATFORM@
+      ndk {
+        abiFilters "@ANDROID_ABI@"
+      }
+    }
+
+    buildTypes {
+      release {
+         ndk {
+           abiFilters "@ANDROID_ABI@"
+         }
+         minifyEnabled = true
+         shrinkResources = true
+         proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+       }
+      debug {
+         ndk {
+           abiFilters "@ANDROID_ABI@"
+         }
+         minifyEnabled = true
+         shrinkResources = true
+         proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+       }
+    }
+}
+
+// Add Sentry's SDK as a dependency.
+apply from: 'sentry-dependency.gradle'
+
+dependencies {
+    implementation sentryAndroidDependency
+}
