@@ -54,9 +54,14 @@ jobs:
           echo "CMAKE_BUILD_DIR=${BUILD_ROOT}/builddir" >> $GITHUB_ENV
           
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        run: |
+          echo "/usr/local/lib/android/sdk/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "ANDROID_SDK_ROOT=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+
       - name: Install Android SDK components
-        run: sdkmanager "ndk;$ANDROID_NDK_VERSION" "build-tools;$ANDROID_BUILD_TOOLS_VERSION"
+        run: |
+          sdkmanager --version
+          sdkmanager "ndk;$ANDROID_NDK_VERSION" "build-tools;$ANDROID_BUILD_TOOLS_VERSION"
 
       - name: 💎 Setup ruby
         uses: ruby/setup-ruby@v1.343.0
