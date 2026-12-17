@@ -14,6 +14,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+
+    env:
+      VCPKG_BINARY_SOURCES: "clear;files,/home/runner/vcpkg-cache,readwrite"
+
     strategy:
       fail-fast: true
       matrix:
@@ -107,6 +111,17 @@ jobs:
           gradle -p platform/android/sentry-bootstrap \
             --no-daemon extractSentryNdk
 
+      - name: Create vcpkg cache directory
+        run: mkdir -p /home/runner/vcpkg-cache
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/vcpkg-cache
+          key: vcpkg-android-${{ matrix.triplet }}-${{ github.sha }}
+          restore-keys: |
+            vcpkg-android-${{ matrix.triplet }}-
+
       - name: 🌱 Install dependencies and generate project files
         env:
           WORKSPACE: ${{ github.workspace }}
@@ -144,6 +159,13 @@ jobs:
                 -D QT_ANDROID_SIGN_AAB=${SIGN_BUILD} \
                 -D QT_ANDROID_SIGN_APK=${SIGN_BUILD} \
                 -D VCPKG_INSTALL_OPTIONS="--allow-unsupported;--x-abi-tools-use-exact-versions"
+
+      - name: Save vcpkg binary cache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/vcpkg-cache
+          key: vcpkg-android-${{ matrix.triplet }}-${{ github.sha }}
 
       - name: 📑 Upload Dep Build Logs
         uses: actions/upload-artifact@v7
