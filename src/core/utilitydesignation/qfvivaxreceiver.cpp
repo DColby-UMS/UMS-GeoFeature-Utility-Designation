@@ -85,8 +85,17 @@ bool QfVivaxReceiver::write(const vivax::Record &record)
   if(layers.size()!=1) return fail(QStringLiteral("Exactly one Designation Points layer required"));
   auto *layer=qobject_cast<QgsVectorLayer *>(layers.first());
   if(!layer || !layer->isValid() || layer->wkbType()!=Qgis::WkbType::PointZ || layer->isEditable()) return fail(QStringLiteral("Target must be valid PointZ and not already editing"));
-  for(const auto &[type,fields]:vivax::schema) for(const auto &field:fields)
-    if(layer->fields().indexFromName(QString::fromLatin1(field.name))<0) return fail(QStringLiteral("Missing field: %1").arg(QString::fromLatin1(field.name)));
+  for(const auto &[type,fields]:vivax::schema) {
+   for(const auto &field:fields) {
+      const QString name=QString::fromLatin1(field.name);
+
+      if(name=="marker_scaled_signal" || name=="marker_depth_mm")
+         continue;
+
+      if(layer->fields().indexFromName(name)<0)
+         return fail(QStringLiteral("Missing field: %1").arg(name));
+   }
+}
   QgsCoordinateReferenceSystem source(mSourceCrs);
   if(!source.isValid() || !source.isGeographic() || !layer->crs().isValid()) return fail(QStringLiteral("Valid geographic source and target CRS required"));
   // GPS antenna position only; no implicit tilt correction or depth subtraction.

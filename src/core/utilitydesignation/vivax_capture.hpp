@@ -33,8 +33,35 @@ class Correlator {
  p.parts.emplace(m.type,m.attributes);
  }
  // Caller must acknowledge only after durable feature save; incomplete records remain available for reporting until expired.
- std::vector<Record> ready(Clock::time_point now,std::chrono::milliseconds wait=std::chrono::milliseconds(1500)) const {
- std::vector<Record> out; for(const auto& [k,p]:pending){if(!p.parts.count("LOC3")||!p.parts.count("GPS3"))continue; bool tilt=p.parts.count("TLT3"); if(!tilt&&now-p.first<wait)continue; Record r{k,{},tilt};for(const auto& [type,a]:p.parts)r.attributes.insert(a.begin(),a.end());out.push_back(std::move(r));}return out;
+ std::vector<Record> ready(Clock::time_point now,
+     std::chrono::milliseconds wait=std::chrono::milliseconds(1500)) const {
+   std::vector<Record> out;
+
+   for(const auto& [k,p]:pending){
+     if(!p.parts.count("LOC3") || !p.parts.count("GPS3"))
+       continue;
+
+     bool tilt=p.parts.count("TLT3");
+     bool marker=p.parts.count("ML_DEPTH1");
+
+     if((!tilt || !marker) && now-p.first<wait)
+       continue;
+
+     Record r{k,{},tilt};
+
+     for(const auto& [type,a]:p.parts){
+       for(const auto& [name,value]:a){
+         if(name=="marker_scaled_signal" || name=="marker_depth_mm")
+           continue;
+
+         r.attributes.emplace(name,value);
+       }
+     }
+
+     out.push_back(std::move(r));
+   }
+
+   return out;
  }
  void acknowledge(const Key& k){delivered.insert(k);pending.erase(k);}
  std::vector<Key> expire(Clock::time_point now,std::chrono::seconds age=std::chrono::seconds(30)){std::vector<Key> out;for(auto i=pending.begin();i!=pending.end();){if(now-i->second.first>=age){out.push_back(i->first);i=pending.erase(i);}else ++i;}return out;}
