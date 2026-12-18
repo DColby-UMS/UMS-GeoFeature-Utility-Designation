@@ -28,6 +28,18 @@ jobs:
             artifact_name: 'android-arm64'
 
     steps:
+      - name: Free up runner disk space
+        shell: bash
+        run: |
+          echo "Disk space before cleanup:"
+          df -h
+          sudo rm -rf /usr/share/swift
+          sudo rm -rf /usr/local/share/boost
+          sudo rm -rf /usr/local/.ghcup
+          sudo rm -rf /opt/ghc
+          sudo apt-get clean
+          echo "Disk space after cleanup:"
+          df -h
       - name: 🐣 Checkout
         uses: actions/checkout@v7.0.1
         with:
@@ -166,7 +178,15 @@ jobs:
         with:
           path: /home/runner/vcpkg-cache
           key: vcpkg-android-${{ matrix.triplet }}-${{ github.sha }}
-
+      - name: Remove local vcpkg binary cache
+        shell: bash
+        run: |
+          echo "Disk space before cache cleanup:"
+          df -h
+          du -sh /home/runner/vcpkg-cache
+          rm -rf /home/runner/vcpkg-cache
+          echo "Disk space after cache cleanup:"
+          df -h
       - name: 📑 Upload Dep Build Logs
         uses: actions/upload-artifact@v7
         if: ${{ failure() && env.CMAKE_BUILD_DIR != '' }}
@@ -178,7 +198,13 @@ jobs:
       - name: 🌋 Build
         run: |
           cmake --build "${{ env.CMAKE_BUILD_DIR }}" --target qfield --config ${{ env.BUILD_TYPE }}
-
+      - name: Check disk space before APK packaging
+        shell: bash
+        run: |
+          echo "Available disk space:"
+          df -h
+          echo "Build directory size:"
+          du -sh "${CMAKE_BUILD_DIR}"
       - name: Package test APK
         run: |
           cmake --build "${CMAKE_BUILD_DIR}" --target bundle --config Release
