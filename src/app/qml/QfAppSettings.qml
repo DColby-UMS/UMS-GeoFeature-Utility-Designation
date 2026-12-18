@@ -2276,7 +2276,7 @@ Page {
         property string lastStatus: qsTr("Not connected")
         property int capturedCount: 0
         property string lastLog: ""
-        property stringList streamLines: []
+        property var streamLines: []
         Component.onCompleted: {
           if (Qt.platform.os === "android") {
             try {
