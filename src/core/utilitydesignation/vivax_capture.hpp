@@ -15,7 +15,8 @@ inline double degrees(double raw,const std::string& hemi,bool latitude){
 inline Position position(const Attributes& a,const std::string& p){
  auto n=[&](const std::string& s){return std::get<double>(a.at(p+s));};
  auto t=[&](const std::string& s){return std::get<std::string>(a.at(p+s));};
- if(std::get<std::int64_t>(a.at(p+"fix"))!=4) throw std::invalid_argument("RTK fix required by prototype");
+ const auto fix=std::get<std::int64_t>(a.at(p+"fix"));
+ if(fix<1||fix>5) throw std::invalid_argument("A valid measured GPS fix (1-5) is required; RTK fixed is optional");
  return {degrees(n("longitude"),t("lon_hemi"),false),degrees(n("latitude"),t("lat_hemi"),true),n("altitude_m")};
 }
 struct Record {Key key; Attributes attributes; bool hasTilt;};

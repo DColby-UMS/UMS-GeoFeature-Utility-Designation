@@ -19,20 +19,37 @@ public:
   Q_INVOKABLE void setDiagnostics(bool enabled) { mDiagnostics = enabled; }
   Q_PROPERTY(bool connected READ connected NOTIFY connectionChanged)
   Q_PROPERTY(bool armed READ armed NOTIFY armedChanged)
+  Q_PROPERTY(bool connecting READ connecting NOTIFY connectionChanged)
+  Q_PROPERTY(QString connectionState READ connectionState NOTIFY connectionChanged)
+  Q_PROPERTY(QString connectionError READ connectionError NOTIFY connectionErrorChanged)
+  Q_PROPERTY(bool dataReceived READ dataReceived NOTIFY dataReceivedChanged)
   bool connected() const;
+  bool connecting() const;
+  QString connectionState() const;
+  QString connectionError() const { return mConnectionError; }
+  bool dataReceived() const { return mDataReceived; }
   bool armed() const { return mEnabled; }
 signals:
   void connectionChanged();
+  void connectionErrorChanged();
+  void dataReceivedChanged();
   void armedChanged();
   void streamLine(const QString &line);
   void status(const QString &message);
   void captured(const QString &serial, const QString &logNumber);
 private:
+  void setConnectionError(const QString &message);
+  void resetStream();
   void feed(const QByteArray &bytes);
   void process();
   bool write(const vivax::Record &record);
   QBluetoothSocket *mSocket;
   QTimer mTimer;
+  QTimer mConnectionTimer;
+  QString mConnectionError;
+  bool mPermissionPending = false;
+  quint64 mConnectionAttempt = 0;
+  bool mDataReceived = false;
   vivax::Framer mFramer;
   vivax::Correlator mCorrelator;
   QString mSourceCrs;
