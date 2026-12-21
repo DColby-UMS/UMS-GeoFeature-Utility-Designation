@@ -32,11 +32,13 @@ Page {
   function openDesignationSettings() {
     reset();
     currentPanel = 3;
+    designationSubTabs.currentIndex = 0;
     visible = true;
   }
 
   function resetDesignationMapControl() {
     designationPanel.mapControlRequested = false;
+    designationSubTabs.currentIndex = 0;
   }
 
   property alias showScaleBar: registry.showScaleBar
@@ -2301,7 +2303,6 @@ Page {
         property string lastStatus: qsTr("Pair the receiver, then connect.")
         property int capturedCount: 0
         property int rawCount: 0
-        property int telemetryCount: 0
         property string lastLog: ""
         property var streamLines: []
         readonly property bool connected: receiver ? receiver.connected : false
@@ -2316,7 +2317,7 @@ Page {
             try {
               receiver = Qt.createQmlObject('import org.qfield.core; QfVivaxReceiver {}', designationPanel, 'VivaxDesignationReceiver');
               receiver.setDiagnostics(designationMonitor.checked);
-              receiver.setContinuousRecording(continuousRecording.checked);
+              receiver.setRawArchiveEnabled(designationRawArchive.checked);
             } catch (error) { lastStatus = qsTr("Bluetooth support unavailable: %1").arg(error); }
           }
         }
@@ -2324,9 +2325,8 @@ Page {
           target: designationPanel.receiver
           function onStatus(message) { designationPanel.lastStatus = message; }
           function onStreamLine(line) { designationPanel.streamLines = designationPanel.streamLines.concat([line]).slice(-20); }
-          function onArchiveCountsChanged(rawCount, telemetryCount) {
+          function onRawArchiveCountChanged(rawCount) {
             designationPanel.rawCount = rawCount;
-            designationPanel.telemetryCount = telemetryCount;
           }
           function onMeasurementUpdated(logNumber) {
             designationPanel.lastStatus = qsTr("Additional measurement saved for log %1").arg(logNumber);
@@ -2350,224 +2350,257 @@ Page {
               designationPanel.lastStatus = qsTr("Scan failed: %1").arg(designationDeviceModel.lastError);
           }
         }
-        ScrollView {
-          id: designationScroll
+        ColumnLayout {
           anchors.fill: parent
-          padding: 12
-          bottomPadding: 12 + mainWindow.sceneBottomMargin
-          contentWidth: availableWidth
-          clip: true
-          ColumnLayout {
-            width: designationScroll.availableWidth
-            spacing: 10
+          spacing: 0
 
-            Label {
-              text: qsTr("Vivax vLoc3-RTK Pro · Test 05")
-              font.bold: true
-              Layout.fillWidth: true
-            }
-            RowLayout {
-              Layout.fillWidth: true
-              spacing: 8
-              Rectangle {
-                Layout.preferredWidth: 16
-                Layout.preferredHeight: 16
-                radius: 8
-                color: designationPanel.connected ? "#68bd38" : (designationPanel.connecting ? "#e5ae41" : "#d66b65")
-              }
-              Label {
-                Layout.fillWidth: true
-                font.bold: true
-                text: designationPanel.receiver ? designationPanel.receiver.connectionState : qsTr("Bluetooth unavailable")
-                wrapMode: Text.WordWrap
-              }
-            }
-            Label {
-              Layout.fillWidth: true
-              wrapMode: Text.WordWrap
-              text: designationPanel.connected ? (designationPanel.receiver.dataReceived ? qsTr("Data received · awaiting designation event") : qsTr("Connected · awaiting receiver data")) : qsTr("Data: not connected")
-              color: designationPanel.connected && designationPanel.receiver.dataReceived ? "#68bd38" : QfTheme.secondaryTextColor
-            }
-            Label {
-              Layout.fillWidth: true
-              visible: !!designationPanel.receiver && designationPanel.receiver.connectionError.length > 0
-              text: designationPanel.receiver ? designationPanel.receiver.connectionError : ""
-              color: "#d66b65"
-              wrapMode: Text.WordWrap
-            }
-            Label {
-              Layout.fillWidth: true
-              text: qsTr("Pair in Android settings first. Close other apps connected to the receiver. Classic Bluetooth only.")
-              wrapMode: Text.WordWrap
-              color: QfTheme.secondaryTextColor
-            }
-            QfButton {
-              Layout.fillWidth: true
-              enabled: !!designationPanel.receiver && !designationPanel.connected && !designationPanel.connecting
-              text: designationPanel.scanning ? qsTr("Stop scan") : qsTr("Scan for nearby devices")
-              onClicked: {
-                if (designationPanel.scanning)
-                  designationPanel.stopScan();
-                else
-                  designationDeviceModel.startDeviceDiscovery();
-              }
-            }
-            QfComboBox {
-              id: designationDeviceCombo
-              Layout.fillWidth: true
-              enabled: !designationPanel.connected && !designationPanel.connecting
-              model: designationDeviceModel
-              textRole: "display"
-              valueRole: "DeviceAddress"
-              currentIndex: -1
-              displayText: currentIndex >= 0 ? currentText : qsTr("Select the Vivax receiver")
-              onActivated: {
-                if (currentIndex >= 0 && currentValue) {
-                  designationAddress.text = String(currentValue);
-                  designationPanel.stopScan();
+          QfTabBar {
+            id: designationSubTabs
+            model: [qsTr("Capture"), qsTr("Telemetry")]
+            Layout.fillWidth: true
+            Layout.preferredHeight: defaultHeight
+          }
+
+          StackLayout {
+            currentIndex: designationSubTabs.currentIndex
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+
+            ScrollView {
+              id: designationCaptureScroll
+              padding: 12
+              bottomPadding: 12 + mainWindow.sceneBottomMargin
+              contentWidth: availableWidth
+              clip: true
+              ColumnLayout {
+                width: designationCaptureScroll.availableWidth
+                spacing: 10
+                Label {
+                  text: qsTr("Vivax vLoc3-RTK Pro · Test 06")
+                  font.bold: true
+                  Layout.fillWidth: true
+                }
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: 8
+                  Rectangle {
+                    Layout.preferredWidth: 16
+                    Layout.preferredHeight: 16
+                    radius: 8
+                    color: designationPanel.connected ? "#68bd38" : (designationPanel.connecting ? "#e5ae41" : "#d66b65")
+                  }
+                  Label {
+                    Layout.fillWidth: true
+                    font.bold: true
+                    text: designationPanel.receiver ? designationPanel.receiver.connectionState : qsTr("Bluetooth unavailable")
+                    wrapMode: Text.WordWrap
+                  }
+                }
+                Label {
+                  Layout.fillWidth: true
+                  wrapMode: Text.WordWrap
+                  text: designationPanel.connected ? (designationPanel.receiver.dataReceived ? qsTr("Data received · receiver connected") : qsTr("Connected · awaiting receiver data")) : qsTr("Data: not connected")
+                  color: designationPanel.connected && designationPanel.receiver.dataReceived ? "#68bd38" : QfTheme.secondaryTextColor
+                }
+                Label {
+                  Layout.fillWidth: true
+                  visible: !!designationPanel.receiver && designationPanel.receiver.connectionError.length > 0
+                  text: designationPanel.receiver ? designationPanel.receiver.connectionError : ""
+                  color: "#d66b65"
+                  wrapMode: Text.WordWrap
+                }
+                Label {
+                  Layout.fillWidth: true
+                  text: qsTr("Pair in Android settings first. Close other apps connected to the receiver. Classic Bluetooth only.")
+                  wrapMode: Text.WordWrap
+                  color: QfTheme.secondaryTextColor
+                }
+                QfButton {
+                  Layout.fillWidth: true
+                  enabled: !!designationPanel.receiver && !designationPanel.connected && !designationPanel.connecting
+                  text: designationPanel.scanning ? qsTr("Stop scan") : qsTr("Scan for nearby devices")
+                  onClicked: {
+                    if (designationPanel.scanning)
+                      designationPanel.stopScan();
+                    else
+                      designationDeviceModel.startDeviceDiscovery();
+                  }
+                }
+                QfComboBox {
+                  id: designationDeviceCombo
+                  Layout.fillWidth: true
+                  enabled: !designationPanel.connected && !designationPanel.connecting
+                  model: designationDeviceModel
+                  textRole: "display"
+                  valueRole: "DeviceAddress"
+                  currentIndex: -1
+                  displayText: currentIndex >= 0 ? currentText : qsTr("Select the Vivax receiver")
+                  onActivated: {
+                    if (currentIndex >= 0 && currentValue) {
+                      designationAddress.text = String(currentValue);
+                      designationPanel.stopScan();
+                    }
+                  }
+                }
+                Label {
+                  text: qsTr("Bluetooth address")
+                  Layout.fillWidth: true
+                }
+                TextField {
+                  id: designationAddress
+                  Layout.fillWidth: true
+                  placeholderText: "00:00:00:00:00:00"
+                  enabled: !!designationPanel.receiver && !designationPanel.connected && !designationPanel.connecting
+                  inputMethodHints: Qt.ImhNoPredictiveText
+                }
+                RowLayout {
+                  Layout.fillWidth: true
+                  Button {
+                    Layout.fillWidth: true
+                    text: qsTr("Connect")
+                    enabled: !!designationPanel.receiver && !designationPanel.connected && !designationPanel.connecting && !designationPanel.scanning && designationAddress.text.trim().length > 0
+                    onClicked: {
+                      designationPanel.streamLines = [];
+                      designationPanel.mapControlRequested = true;
+                      designationPanel.receiver.connectReceiver(designationAddress.text);
+                    }
+                  }
+                  Button {
+                    Layout.fillWidth: true
+                    text: designationPanel.connecting ? qsTr("Cancel") : qsTr("Disconnect")
+                    enabled: designationPanel.connected || designationPanel.connecting
+                    onClicked: designationPanel.receiver.disconnectReceiver()
+                  }
+                }
+                Rectangle {
+                  Layout.fillWidth: true
+                  Layout.preferredHeight: 1
+                  color: QfTheme.secondaryTextColor
+                  opacity: 0.4
+                }
+                Label {
+                  text: qsTr("Automatic designation capture")
+                  font.bold: true
+                  Layout.fillWidth: true
+                }
+                Label {
+                  text: qsTr("Target: Designation Points · 52 attributes")
+                  wrapMode: Text.WordWrap
+                  Layout.fillWidth: true
+                }
+                Label {
+                  text: qsTr("Verified GPS source CRS")
+                  Layout.fillWidth: true
+                }
+                TextField {
+                  id: designationCrs
+                  placeholderText: qsTr("e.g. 4326 or EPSG:4326 (verify receiver datum)")
+                  Layout.fillWidth: true
+                  enabled: !!designationPanel.receiver && !designationPanel.armed
+                  inputMethodHints: Qt.ImhNoPredictiveText
+                }
+                RowLayout {
+                  Layout.fillWidth: true
+                  CheckBox {
+                    id: designationAltitude
+                    enabled: !!designationPanel.receiver && !designationPanel.armed
+                  }
+                  Label {
+                    Layout.fillWidth: true
+                    text: qsTr("GPS3 antenna altitude reference confirmed for geometry Z")
+                    wrapMode: Text.WordWrap
+                  }
+                }
+                Label {
+                  Layout.fillWidth: true
+                  visible: !designationPanel.armed
+                  text: !designationPanel.connected ? qsTr("Connect the receiver to enable capture.") : (designationCrs.text.trim().length === 0 ? qsTr("Enter the verified geographic source CRS.") : (!designationAltitude.checked ? qsTr("Confirm the altitude reference.") : qsTr("Ready to enable capture. The app will check the target layer and CRS.")))
+                  wrapMode: Text.WordWrap
+                  color: QfTheme.secondaryTextColor
+                }
+                QfButton {
+                  Layout.fillWidth: true
+                  text: designationPanel.armed ? qsTr("Stop automatic capture") : qsTr("Enable automatic capture")
+                  enabled: page.designationCanToggle
+                  onClicked: page.toggleDesignationCapture()
+                }
+                Label {
+                  Layout.fillWidth: true
+                  font.bold: true
+                  text: designationPanel.armed ? qsTr("Capture: enabled") : qsTr("Capture: disabled")
+                  color: designationPanel.armed ? "#68bd38" : QfTheme.secondaryTextColor
+                }
+                Label {
+                  text: qsTr("Points saved: %1 | Last log: %2").arg(designationPanel.capturedCount).arg(designationPanel.lastLog || "—")
+                  wrapMode: Text.WordWrap
+                  Layout.fillWidth: true
+                }
+                Label {
+                  text: designationPanel.lastStatus
+                  wrapMode: Text.WordWrap
+                  Layout.fillWidth: true
+                }
+                Label {
+                  text: qsTr("Each valid receiver log creates one point while capture is enabled. Fixed RTK is optional; a valid measured GPS fix is required.")
+                  wrapMode: Text.WordWrap
+                  Layout.fillWidth: true
+                  color: QfTheme.secondaryTextColor
                 }
               }
             }
-            Label {
-              text: qsTr("Bluetooth address")
-              Layout.fillWidth: true
-            }
-            TextField {
-              id: designationAddress
-              Layout.fillWidth: true
-              placeholderText: "00:00:00:00:00:00"
-              enabled: !!designationPanel.receiver && !designationPanel.connected && !designationPanel.connecting
-              inputMethodHints: Qt.ImhNoPredictiveText
-            }
-            RowLayout {
-              Layout.fillWidth: true
-              Button {
-                Layout.fillWidth: true
-                text: qsTr("Connect")
-                enabled: !!designationPanel.receiver && !designationPanel.connected && !designationPanel.connecting && !designationPanel.scanning && designationAddress.text.trim().length > 0
-                onClicked: {
-                  designationPanel.streamLines = [];
-                  designationPanel.mapControlRequested = true;
-                  designationPanel.receiver.connectReceiver(designationAddress.text);
+
+            ScrollView {
+              id: designationTelemetryScroll
+              padding: 12
+              bottomPadding: 12 + mainWindow.sceneBottomMargin
+              contentWidth: availableWidth
+              clip: true
+              ColumnLayout {
+                width: designationTelemetryScroll.availableWidth
+                spacing: 10
+                Label {
+                  text: qsTr("Optional telemetry and diagnostics")
+                  font.bold: true
+                  Layout.fillWidth: true
+                }
+                CheckBox {
+                  id: designationRawArchive
+                  text: qsTr("Save raw event messages")
+                  checked: false
+                  enabled: !!designationPanel.receiver && !designationPanel.armed
+                  Layout.fillWidth: true
+                  onToggled: {
+                    if (designationPanel.receiver) designationPanel.receiver.setRawArchiveEnabled(checked);
+                  }
+                }
+                Label {
+                  text: qsTr("For troubleshooting only. Requires Vivax Raw Data in the project. Saves designation-event packets only while capture is enabled. No continuous GPS or guidance telemetry.")
+                  Layout.fillWidth: true
+                  wrapMode: Text.WordWrap
+                  color: QfTheme.secondaryTextColor
+                }
+                Label {
+                  Layout.fillWidth: true
+                  visible: designationRawArchive.checked || designationPanel.rawCount > 0
+                  text: qsTr("Raw diagnostic records saved: %1").arg(designationPanel.rawCount)
+                }
+                CheckBox {
+                  id: designationMonitor
+                  text: qsTr("Show live packet diagnostics (not saved)")
+                  checked: false
+                  Layout.fillWidth: true
+                  onToggled: {
+                    designationPanel.streamLines = [];
+                    if (designationPanel.receiver) designationPanel.receiver.setDiagnostics(checked);
+                  }
+                }
+                Label {
+                  visible: designationMonitor.checked
+                  text: designationPanel.streamLines.length > 0 ? designationPanel.streamLines.join("\n") : qsTr("No designation messages received yet.")
+                  wrapMode: Text.WrapAnywhere
+                  Layout.fillWidth: true
                 }
               }
-              Button {
-                Layout.fillWidth: true
-                text: designationPanel.connecting ? qsTr("Cancel") : qsTr("Disconnect")
-                enabled: designationPanel.connected || designationPanel.connecting
-                onClicked: designationPanel.receiver.disconnectReceiver()
-              }
-            }
-            Rectangle {
-              Layout.fillWidth: true
-              Layout.preferredHeight: 1
-              color: QfTheme.secondaryTextColor
-              opacity: 0.4
-            }
-            Label {
-              text: qsTr("Automatic designation capture")
-              font.bold: true
-              Layout.fillWidth: true
-            }
-            Label {
-              text: qsTr("Target: Designation Points · 48 protocol attributes + capture metadata")
-              wrapMode: Text.WordWrap
-              Layout.fillWidth: true
-            }
-            Label {
-              text: qsTr("Verified GPS source CRS")
-              Layout.fillWidth: true
-            }
-            TextField {
-              id: designationCrs
-              placeholderText: qsTr("e.g. 4326 or EPSG:4326 (verify receiver datum)")
-              Layout.fillWidth: true
-              enabled: !!designationPanel.receiver && !designationPanel.armed
-              inputMethodHints: Qt.ImhNoPredictiveText
-            }
-            RowLayout {
-              Layout.fillWidth: true
-              CheckBox {
-                id: designationAltitude
-                enabled: !!designationPanel.receiver && !designationPanel.armed
-              }
-              Label {
-                Layout.fillWidth: true
-                text: qsTr("GPS3 antenna altitude reference confirmed for geometry Z")
-                wrapMode: Text.WordWrap
-              }
-            }
-            Label {
-              Layout.fillWidth: true
-              visible: !designationPanel.armed
-              text: !designationPanel.connected ? qsTr("Connect the receiver to enable capture.") : (designationCrs.text.trim().length === 0 ? qsTr("Enter the verified geographic source CRS.") : (!designationAltitude.checked ? qsTr("Confirm the altitude reference.") : qsTr("Ready to enable capture. The app will check the target layer and CRS.")))
-              wrapMode: Text.WordWrap
-              color: QfTheme.secondaryTextColor
-            }
-            CheckBox {
-              id: continuousRecording
-              text: qsTr("Record continuous GNSS and guidance telemetry")
-              checked: true
-              enabled: !!designationPanel.receiver && !designationPanel.armed
-              Layout.fillWidth: true
-              onToggled: {
-                if (designationPanel.receiver) designationPanel.receiver.setContinuousRecording(checked);
-              }
-            }
-            Label {
-              text: qsTr("All designation messages are archived during capture. Continuous recording adds background messages and can substantially increase project size.")
-              Layout.fillWidth: true
-              wrapMode: Text.WordWrap
-              color: QfTheme.secondaryTextColor
-            }
-            QfButton {
-              Layout.fillWidth: true
-              text: designationPanel.armed ? qsTr("Stop automatic capture") : qsTr("Enable automatic capture")
-              enabled: page.designationCanToggle
-              onClicked: page.toggleDesignationCapture()
-            }
-            Label {
-              Layout.fillWidth: true
-              font.bold: true
-              text: designationPanel.armed ? qsTr("Capture: enabled") : qsTr("Capture: disabled")
-              color: designationPanel.armed ? "#68bd38" : QfTheme.secondaryTextColor
-            }
-            Label {
-              text: qsTr("Points saved: %1 | Last log: %2").arg(designationPanel.capturedCount).arg(designationPanel.lastLog || "—")
-              wrapMode: Text.WordWrap
-              Layout.fillWidth: true
-            }
-            Label {
-              text: qsTr("Session archive: %1 raw records | %2 telemetry records").arg(designationPanel.rawCount).arg(designationPanel.telemetryCount)
-              Layout.fillWidth: true
-              wrapMode: Text.WordWrap
-            }
-            Label {
-              text: designationPanel.lastStatus
-              wrapMode: Text.WordWrap
-              Layout.fillWidth: true
-            }
-            Label {
-              text: qsTr("RTK fixed is optional. Valid measured GPS fixes are accepted; fix quality remains in the attributes. Capture stops on disconnect or project change.")
-              wrapMode: Text.WordWrap
-              Layout.fillWidth: true
-              color: QfTheme.secondaryTextColor
-            }
-            CheckBox {
-              id: designationMonitor
-              text: qsTr("Show stream diagnostics")
-              checked: true
-              Layout.fillWidth: true
-              onToggled: {
-                designationPanel.streamLines = [];
-                if (designationPanel.receiver) designationPanel.receiver.setDiagnostics(checked);
-              }
-            }
-            Label {
-              visible: designationMonitor.checked
-              text: designationPanel.streamLines.length > 0 ? designationPanel.streamLines.join("\n") : qsTr("No designation messages received yet.")
-              wrapMode: Text.WrapAnywhere
-              Layout.fillWidth: true
             }
           }
         }

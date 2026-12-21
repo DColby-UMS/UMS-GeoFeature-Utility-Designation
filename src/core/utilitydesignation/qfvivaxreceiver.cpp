@@ -5,7 +5,7 @@
 #include <QPermissions>
 #include <QBluetoothUuid>
 #include <QBluetoothServiceInfo>
-#include <QJsonArray>
+#include <QJsonObject>
 #include <QJsonDocument>
 #include <QUuid>
 #include <QStringList>
@@ -50,43 +50,6 @@ bool hasFields(QgsVectorLayer *layer,const QStringList &fields) {
   if(!layer||!layer->isValid()||layer->isEditable()) return false;
   for(const auto &name:fields) if(layer->fields().indexFromName(name)<0) return false;
   return true;
-}
-QJsonObject parsedTokens(const std::string &line,const vivax::PacketType &kind) {
-  const auto tokens=vivax::telemetryTokens(line);
-  QJsonArray all;
-  for(const auto &t:tokens) all.append(QString::fromStdString(t));
-  QJsonObject out{{QStringLiteral("tokens"),all}};
-  QStringList names;
-  int start=0;
-  if(kind.category=="guidance") {
-    start=tokens[0]=="LOG"?2:1;
-    names=QStringList{"compass_deg","offset_direction","transverse_deg","depth_mm","current_ma","scaled_signal","gain_db"};
-  } else if(kind.category=="nmea") {
-    start=1;
-    const auto suffix=QString::fromStdString(kind.type).right(3);
-    if(suffix=="GGA") names=QStringList{"utc","latitude_ddmm","latitude_hemi","longitude_dddmm","longitude_hemi","fix","satellites","hdop","altitude","altitude_unit","geoid_sep","geoid_unit","dgps_age","station_id"};
-    else if(suffix=="RMC") names=QStringList{"utc","status","latitude_ddmm","latitude_hemi","longitude_dddmm","longitude_hemi","speed_knots","course_deg","date","mag_var","mag_var_hemi","mode","navigation_status"};
-    else if(suffix=="GSA") {
-      names=QStringList{"selection_mode","fix_type"};
-      for(int n=1;n<=12;++n) names.append(QStringLiteral("satellite_%1").arg(n));
-      names.append(QStringList{"pdop","hdop","vdop","system_id"});
-    } else if(suffix=="GST") names=QStringList{"utc","rms","semi_major_m","semi_minor_m","orientation_deg","sd_lat_m","sd_lon_m","sd_alt_m"};
-    // Standard checksum: verify without interpreting coordinates as an event.
-    const auto star=line.rfind('*');
-    if(star!=std::string::npos && star+3==line.size() && !line.empty() && line[0]=='$') {
-      unsigned char sum=0; for(std::size_t i=1;i<star;++i) sum^=static_cast<unsigned char>(line[i]);
-      bool ok=false; const auto expected=QString::fromStdString(line.substr(star+1)).toUInt(&ok,16);
-      out.insert("checksum_valid",ok&&expected==sum);
-    }
-  }
-  QJsonObject named;
-  for(int i=0;i<names.size() && static_cast<std::size_t>(i+start)<tokens.size();++i) {
-    QString value=QString::fromStdString(tokens[i+start]);
-    if(kind.category=="nmea" && value.contains('*')) value=value.section('*',0,0);
-    named.insert(names[i],value.isEmpty()?QJsonValue(QJsonValue::Null):QJsonValue(value));
-  }
-  if(!named.isEmpty()) out.insert("fields",named);
-  return out;
 }
 } // namespace
 
@@ -148,7 +111,7 @@ void QfVivaxReceiver::setConnectionError(const QString &message) {
   emit connectionErrorChanged();
 }
 void QfVivaxReceiver::resetStream() {
-  mDiagnosticFramer={};
+  mArchiveFramer={};
   if(mDataReceived) {
     mDataReceived=false;
     emit dataReceivedChanged();
@@ -222,48 +185,49 @@ void QfVivaxReceiver::configureCapture(const QString &sourceCrs, bool altitudeCo
       if(name=="marker_scaled_signal" || name=="marker_depth_mm") continue;
       if(layer->fields().indexFromName(name)<0) { emit status(QStringLiteral("Missing field: %1").arg(name)); return; }
     }
-    if(!mSession.isEmpty()) stopArchive();
-    if(mArchiveFailed || !mRawRows.isEmpty() || !mTelemetryRows.isEmpty()) {
-      emit status(QStringLiteral("Previous archive write failed; restart only after reviewing unsaved data and project storage")); return;
+    if(mEnabled) return;
+    if(mArchiveFailed || !mRawRows.isEmpty()) {
+      emit status(QStringLiteral("Previous diagnostic archive write failed; restart only after reviewing unsaved data and project storage")); return;
     }
-    if(!hasFields(layer,{"marker_scaled_signal","marker_depth_mm","capture_session","captured_utc","source_crs","context_json"})) {
-      emit status(QStringLiteral("Upgrade the Designation Points layer to the Test 04 schema")); return;
+    if(!hasFields(layer,{"marker_type","marker_scaled_signal","marker_depth_mm","capture_session","captured_utc","source_crs","context_json"})) {
+      emit status(QStringLiteral("Use the expanded 52-attribute Designation Points layer")); return;
     }
-    auto *raw=findLayer(QStringLiteral("Vivax Raw Data"));
-    auto *telemetry=findLayer(QStringLiteral("Vivax Telemetry"));
-    const QStringList common{"session_id","sequence_no","received_utc","receiver_address","message_type","category","designator_serial","log_number","parse_status"};
-    QStringList rawFields=common; rawFields.append(QStringList{"raw_text","raw_hex"});
-    QStringList telemetryFields=common; telemetryFields.append(QStringList{"payload_json"});
-    if(!hasFields(raw,rawFields)||!hasFields(telemetry,telemetryFields)||raw->isSpatial()||telemetry->isSpatial()) {
-      emit status(QStringLiteral("Add the Test 04 Vivax Raw Data and Vivax Telemetry tables to the project (nonspatial, no active edits)")); return;
+    mRawLayer=nullptr;
+    if(mRawArchiveEnabled) {
+      auto *raw=findLayer(QStringLiteral("Vivax Raw Data"));
+      const QStringList fields{"session_id","sequence_no","received_utc","receiver_address","message_type","category","designator_serial","log_number","parse_status","raw_text","raw_hex"};
+      if(!hasFields(raw,fields)||raw->isSpatial()) {
+        emit status(QStringLiteral("Add the Vivax Raw Data table for optional diagnostics, or turn raw archiving off")); return;
+      }
+      mRawLayer=raw;
     }
-    mRawLayer=raw; mTelemetryLayer=telemetry;
     mSession=QUuid::createUuid().toString(QUuid::WithoutBraces);
-    mSequence=0; mRawCount=0; mTelemetryCount=0;
-    mArchiveFramer={}; mLatestBackground={}; mEventContexts.clear(); mOptional.clear(); mSaved.clear();
+    mSequence=0; mRawCount=0;
+    mEventReceived.clear(); mOptional.clear(); mSaved.clear();
     mLastFlush=QDateTime::currentDateTimeUtc();
-    emit archiveCountsChanged(0,0);
+    emit rawArchiveCountChanged(0);
   } else {
+    if(!mEnabled && mSession.isEmpty()) return;
     stopArchive();
     if(mArchiveFailed) { mEnabled=false; emit armedChanged(); return; }
   }
+  mArchiveFramer.discardPartial();
   mSourceCrs=normalizedCrs(sourceCrs); mAltitudeConfirmed=altitudeConfirmed; mEnabled=enabled;
+  mCorrelator.reset();
   emit armedChanged();
-  mCorrelator.reset(); mFramer={};
   emit status(enabled ? QStringLiteral("Automatic capture enabled; press the log button on the receiver") : QStringLiteral("Automatic capture disabled"));
 }
 void QfVivaxReceiver::feed(const QByteArray &bytes)
 {
   if(bytes.isEmpty() || !connected()) return;
   if(!mDataReceived) { mDataReceived=true; emit dataReceivedChanged(); }
-  if(!mEnabled) {
-    if(mDiagnostics) for(const auto &line:mDiagnosticFramer.feed(bytes.toStdString())) {
-      if(!vivax::background(vivax::classify(line))) emit streamLine(QString::fromStdString(line));
-    }
-    return;
-  }
+  // Maintain framing even while OFF. Disabled frames cannot enter the correlator
+  // or be written to the optional raw archive.
   for(const auto &frame:mArchiveFramer.feed(bytes.toStdString())) {
-    if(!mEnabled) break;
+    const auto line=vivax::trimToken(frame.bytes);
+    const auto kind=vivax::classify(line,frame.complete);
+    if(mDiagnostics && !vivax::background(kind)) emit streamLine(QString::fromStdString(line));
+    if(!mEnabled) continue;
     handleFrame(frame);
     if(mRawRows.size()>=100 && !flushArchive()) break;
   }
@@ -271,50 +235,37 @@ void QfVivaxReceiver::feed(const QByteArray &bytes)
 }
 void QfVivaxReceiver::handleFrame(const vivax::Frame &frame)
 {
+  if(!mEnabled) return;
   const auto line=vivax::trimToken(frame.bytes);
   const auto kind=vivax::classify(line,frame.complete);
-  const bool background=vivax::background(kind);
+  // Neither normal capture nor optional raw logging stores continuous GUIDE/NMEA.
+  if(vivax::background(kind)) return;
   const auto sequence=++mSequence;
   const auto received=utcNow();
-  QJsonObject payload=parsedTokens(line,kind);
-  QString parseStatus=background?QStringLiteral("background"):QStringLiteral("raw_only");
+  QString parseStatus=frame.complete?QStringLiteral("raw_only"):QStringLiteral("fragment");
   QVariant serial,log;
   std::optional<vivax::Message> message;
   std::optional<vivax::Key> key;
   if(kind.category=="designation") {
     try {
-      // The existing parser uses the verified Format 3 schema; marker fields are optional.
       message=vivax::parse(line);
       key=vivax::Key{std::get<std::string>(message->attributes.at("designator_serial")),std::get<std::int64_t>(message->attributes.at("log_number"))};
       serial=QString::fromStdString(key->first);
       log=QVariant::fromValue(static_cast<qlonglong>(key->second));
-      QJsonObject fields;
-      for(const auto &[name,value]:message->attributes) fields.insert(QString::fromStdString(name),QJsonValue::fromVariant(attributeValue(value)));
-      payload.insert("fields",fields);
       parseStatus="parsed";
     } catch(const std::exception &e) {
       message.reset(); key.reset();
       parseStatus=QStringLiteral("parse_error: %1").arg(QString::fromUtf8(e.what()));
       emit status(QStringLiteral("%1: %2").arg(QString::fromStdString(kind.type),parseStatus));
     }
-  } else if(!frame.complete) parseStatus="fragment";
-  if(background) {
-    QJsonObject snapshot{{"received_utc",received},{"sequence_no",QJsonValue(static_cast<qint64>(sequence))},{"raw",QString::fromStdString(line)},{"payload",payload}};
-    const auto name=QString::fromStdString(kind.type);
-    // Only the observed guidance and standard position/quality sentences enter point context.
-    if(name=="GUIDE" || name.endsWith("GGA") || name.endsWith("RMC") || name.endsWith("GSA") || name.endsWith("GST"))
-      mLatestBackground.insert(name,snapshot);
   }
-  if(vivax::archivePacket(kind,mContinuousRecording)) {
-    const QVariantMap common{{"session_id",mSession},{"sequence_no",QVariant::fromValue(sequence)},{"received_utc",received},{"receiver_address",mReceiverAddress},{"message_type",QString::fromStdString(kind.type)},{"category",QString::fromStdString(kind.category)},{"designator_serial",serial},{"log_number",log},{"parse_status",parseStatus}};
-    QVariantMap raw=common,telemetry=common;
+  if(vivax::shouldArchiveEvent(kind,mEnabled,mRawArchiveEnabled)) {
+    QVariantMap raw{{"session_id",mSession},{"sequence_no",QVariant::fromValue(sequence)},{"received_utc",received},{"receiver_address",mReceiverAddress},{"message_type",QString::fromStdString(kind.type)},{"category",QString::fromStdString(kind.category)},{"designator_serial",serial},{"log_number",log},{"parse_status",parseStatus}};
     const auto bytes=QByteArray::fromStdString(frame.bytes);
     raw.insert("raw_text",QString::fromUtf8(bytes));
     raw.insert("raw_hex",QString::fromLatin1(bytes.toHex()));
-    telemetry.insert("payload_json",compactJson(payload));
-    mRawRows.append(raw); mTelemetryRows.append(telemetry);
+    mRawRows.append(raw);
   }
-  if(mDiagnostics && !background) emit streamLine(QString::fromStdString(line));
   if(message && key) {
     if(mSaved.count(*key)) {
       if(message->type=="TLT3" || message->type=="ML_DEPTH1") {
@@ -326,19 +277,8 @@ void QfVivaxReceiver::handleFrame(const vivax::Frame &frame)
       mCorrelator.ingest(*message,vivax::Clock::now());
       if(message->type=="TLT3" || message->type=="ML_DEPTH1")
         mOptional[*key].insert(message->attributes.begin(),message->attributes.end());
-      if(!mEventContexts.count(*key) && (message->type=="LOC3"||message->type=="GPS3")) {
-        QJsonObject recent;
-        const auto now=QDateTime::fromString(received,Qt::ISODateWithMs);
-        for(auto i=mLatestBackground.begin();i!=mLatestBackground.end();++i) {
-          auto value=i.value().toObject();
-          const auto when=QDateTime::fromString(value.value("received_utc").toString(),Qt::ISODateWithMs);
-          const auto age=when.msecsTo(now);
-          if(when.isValid() && age>=0 && age<=5000) {
-            value.insert("age_ms",QJsonValue(age)); recent.insert(i.key(),value);
-          }
-        }
-        mEventContexts[*key]=QJsonObject{{"association","last_received_before_first_primary_message"},{"event_received_utc",received},{"background",recent}};
-      }
+      if(!mEventReceived.count(*key) && (message->type=="LOC3"||message->type=="GPS3"))
+        mEventReceived[*key]=received;
     } catch(const std::exception &e) { emit status(QString::fromUtf8(e.what())); }
   }
 }
@@ -361,34 +301,35 @@ bool QfVivaxReceiver::appendArchive(QgsVectorLayer *layer,QList<QVariantMap> &ro
 bool QfVivaxReceiver::flushArchive()
 {
   if(mArchiveFailed) return false;
-  if(!appendArchive(mRawLayer.data(),mRawRows,mRawCount)||!appendArchive(mTelemetryLayer.data(),mTelemetryRows,mTelemetryCount)) {
+  if(mRawRows.isEmpty()) return true;
+  if(!appendArchive(mRawLayer.data(),mRawRows,mRawCount)) {
     mArchiveFailed=true; mEnabled=false; emit armedChanged();
-    emit archiveCountsChanged(mRawCount,mTelemetryCount);
-    emit status(QStringLiteral("Archive save failed; capture stopped. Unsaved raw rows: %1, telemetry rows: %2. Do not restart until reviewed.").arg(mRawRows.size()).arg(mTelemetryRows.size()));
+    emit rawArchiveCountChanged(mRawCount);
+    emit status(QStringLiteral("Optional raw archive save failed; capture stopped. Unsaved rows: %1. Do not restart until reviewed.").arg(mRawRows.size()));
     return false;
   }
-  emit archiveCountsChanged(mRawCount,mTelemetryCount);
+  emit rawArchiveCountChanged(mRawCount);
   mLastFlush=QDateTime::currentDateTimeUtc();
   return true;
 }
 void QfVivaxReceiver::stopArchive()
 {
-  if(!mSession.isEmpty() && !mArchiveFailed) {
-    for(const auto &frame:mArchiveFramer.finish()) handleFrame(frame);
-    flushArchive();
-  }
-  mRawLayer=nullptr; mTelemetryLayer=nullptr;
-  mSession.clear(); mLatestBackground={}; mOptional.clear(); mEventContexts.clear(); mSaved.clear();
+  // Do not turn an incomplete frame into an event when capture is turned OFF.
+  if(!mSession.isEmpty() && !mArchiveFailed) flushArchive();
+  mRawLayer=nullptr;
+  mSession.clear(); mEventReceived.clear(); mOptional.clear(); mSaved.clear();
+  mCorrelator.reset();
+  mArchiveFramer.discardPartial();
 }
 bool QfVivaxReceiver::updateOptional(const vivax::Key &key,const vivax::Attributes &values)
 {
   auto *layer=findLayer(QStringLiteral("Designation Points"));
-  if(!layer || !layer->isValid() || layer->isEditable()) { emit status(QStringLiteral("Late measurement archived but point cannot be edited")); return false; }
+  if(!layer || !layer->isValid() || layer->isEditable()) { emit status(QStringLiteral("Late measurement received but point cannot be edited")); return false; }
   const QString filter=QStringLiteral("\"capture_session\" = %1 AND \"designator_serial\" = %2 AND \"log_number\" = %3")
     .arg(QgsExpression::quotedString(mSession),QgsExpression::quotedString(QString::fromStdString(key.first)),QString::number(static_cast<qlonglong>(key.second)));
   QgsFeature f,other;
   auto iterator=layer->getFeatures(QgsFeatureRequest().setFilterExpression(filter));
-  if(!iterator.nextFeature(f)||iterator.nextFeature(other)) { emit status(QStringLiteral("Late measurement archived; target point not unique")); return false; }
+  if(!iterator.nextFeature(f)||iterator.nextFeature(other)) { emit status(QStringLiteral("Late measurement received; target point not unique in current session")); return false; }
   iterator.close();
   QgsAttributeMap changes;
   for(const auto &[name,value]:values) {
@@ -397,12 +338,12 @@ bool QfVivaxReceiver::updateOptional(const vivax::Key &key,const vivax::Attribut
     if(i<0) continue;
     const QVariant incoming=attributeValue(value), existing=f.attribute(i);
     if(QgsVariantUtils::isNull(existing)) changes.insert(i,incoming);
-    else if(existing!=incoming) { emit status(QStringLiteral("Conflicting late measurement archived; existing point unchanged")); return false; }
+    else if(existing!=incoming) { emit status(QStringLiteral("Conflicting late measurement; existing point unchanged")); return false; }
   }
   if(changes.isEmpty()) return false;
   if(!layer->startEditing()) return false;
   if(!layer->changeAttributeValues(f.id(),changes) || !layer->commitChanges()) {
-    layer->rollBack(); mEnabled=false; emit armedChanged(); emit status(QStringLiteral("Late measurement update failed; raw data retained and capture stopped")); return false;
+    layer->rollBack(); mEnabled=false; emit armedChanged(); emit status(QStringLiteral("Late measurement update failed; capture stopped")); return false;
   }
   layer->triggerRepaint(); return true;
 }
@@ -413,7 +354,7 @@ void QfVivaxReceiver::process()
   if(!mRawRows.isEmpty() && (mRawRows.size()>=100 || mLastFlush.msecsTo(QDateTime::currentDateTimeUtc())>=1000))
     if(!flushArchive()) return;
   for(const auto &key:mCorrelator.expire(now)) {
-    mEventContexts.erase(key); mOptional.erase(key);
+    mEventReceived.erase(key); mOptional.erase(key);
     emit status(QStringLiteral("Designation expired: %1").arg(static_cast<qlonglong>(key.second)));
   }
   for(const auto &record:mCorrelator.ready(now)) {
@@ -423,17 +364,20 @@ void QfVivaxReceiver::process()
       auto complete=record;
       const auto optional=mOptional.find(record.key);
       if(optional!=mOptional.end()) complete.attributes.insert(optional->second.begin(),optional->second.end());
-      if(write(complete)) {
-        mSaved.insert(record.key); mEventContexts.erase(record.key); mOptional.erase(record.key);
+      bool created=false;
+      if(write(complete,created)) {
+        mSaved.insert(record.key); mEventReceived.erase(record.key); mOptional.erase(record.key);
         mCorrelator.acknowledge(record.key);
-        emit captured(QString::fromStdString(record.key.first),QString::number(static_cast<qlonglong>(record.key.second)));
+        if(created) emit captured(QString::fromStdString(record.key.first),QString::number(static_cast<qlonglong>(record.key.second)));
       }
     }
     catch(const std::exception &e){ emit status(QString::fromUtf8(e.what())); }
   }
 }
-bool QfVivaxReceiver::write(const vivax::Record &record)
+bool QfVivaxReceiver::write(const vivax::Record &record, bool &created)
 {
+  created=false;
+  if(!mEnabled) return false;
   auto fail=[this](const QString &s){ emit status(s); return false; };
   if(!mAltitudeConfirmed) return fail(QStringLiteral("Confirm source altitude reference before capture"));
   const auto layers=QgsProject::instance()->mapLayersByName(QStringLiteral("Designation Points"));
@@ -465,12 +409,30 @@ bool QfVivaxReceiver::write(const vivax::Record &record)
     if(i<0) continue;
     attrs.insert(i,std::visit([](const auto &v)->QVariant { using T=std::decay_t<decltype(v)>; if constexpr(std::is_same_v<T,std::string>) return QString::fromStdString(v); else if constexpr(std::is_same_v<T,std::int64_t>) return QVariant::fromValue(static_cast<qlonglong>(v)); else return QVariant(v); },value));
   }
-  const auto ctx=mEventContexts.find(record.key);
-  const QJsonObject context=ctx==mEventContexts.end()?QJsonObject():ctx->second;
-  const QVariantMap extra{{"capture_session",mSession},{"captured_utc",context.value("event_received_utc").toString(utcNow())},{"source_crs",mSourceCrs},{"context_json",compactJson(context)}};
+  // Suppress retransmissions across pause/resume and app sessions using the
+  // receiver log key plus GPS date/time; a reused log number with a new timestamp
+  // is still a new event. Do not create a duplicate row or increment the counter.
+  const auto gpsDate=QString::fromStdString(std::get<std::string>(record.attributes.at("gps_date")));
+  const auto gpsTime=QString::fromStdString(std::get<std::string>(record.attributes.at("gps_time")));
+  const QString filter=QStringLiteral("\"designator_serial\" = %1 AND \"log_number\" = %2 AND \"gps_date\" = %3 AND \"gps_time\" = %4")
+    .arg(QgsExpression::quotedString(QString::fromStdString(record.key.first)),QString::number(static_cast<qlonglong>(record.key.second)),QgsExpression::quotedString(gpsDate),QgsExpression::quotedString(gpsTime));
+  QgsFeature existing;
+  auto iterator=layer->getFeatures(QgsFeatureRequest().setFilterExpression(filter).setLimit(1));
+  if(iterator.nextFeature(existing)) {
+    iterator.close();
+    emit status(QStringLiteral("Receiver log already saved; duplicate ignored"));
+    return true;
+  }
+  iterator.close();
+  const auto receipt=mEventReceived.find(record.key);
+  const QString capturedUtc=receipt==mEventReceived.end()?utcNow():receipt->second;
+  // Keep the existing metadata fields for compatibility, without storing
+  // continuous background messages or duplicating telemetry on each point.
+  const QJsonObject context{{"association","receiver_serial_and_log"},{"event_received_utc",capturedUtc}};
+  const QVariantMap extra{{"capture_session",mSession},{"captured_utc",capturedUtc},{"source_crs",mSourceCrs},{"context_json",compactJson(context)}};
   for(auto i=extra.constBegin();i!=extra.constEnd();++i) {
     const int index=layer->fields().indexFromName(i.key());
-    if(index<0) return fail(QStringLiteral("Test 04 schema changed during capture"));
+    if(index<0) return fail(QStringLiteral("Designation Points schema changed during capture"));
     attrs.insert(index,i.value());
   }
   QgsGeometry geometry(new QgsPoint(xy.x(),xy.y(),p.alt));
@@ -478,5 +440,5 @@ bool QfVivaxReceiver::write(const vivax::Record &record)
   if(!layer->startEditing()) return fail(QStringLiteral("Cannot start editing"));
   if(!layer->addFeature(feature)){ layer->rollBack(); return fail(QStringLiteral("Cannot add designation point")); }
   if(!layer->commitChanges()){ const auto error=layer->commitErrors().join(QStringLiteral("; ")); layer->rollBack(); mEnabled=false; emit armedChanged(); return fail(QStringLiteral("Commit failed; capture disabled to prevent duplicate retry: ")+error); }
-  layer->triggerRepaint(); return true;
+  layer->triggerRepaint(); created=true; return true;
 }

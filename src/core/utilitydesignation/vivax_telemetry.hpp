@@ -46,6 +46,10 @@ public:
     }
     return out;
   }
+  // Discard a frame that straddles the capture ON/OFF boundary.
+  void discardPartial() {
+    if(!buffer.empty()) { buffer.clear(); oversized=true; }
+  }
   std::vector<Frame> finish() {
     std::vector<Frame> out;
     if(!buffer.empty()) out.push_back({std::move(buffer),false});
@@ -70,4 +74,8 @@ inline PacketType classify(const std::string &line, bool complete=true) {
 }
 inline bool background(const PacketType &p) { return p.category=="nmea"||p.category=="guidance"; }
 inline bool archivePacket(const PacketType &p,bool continuous) { return continuous||!background(p); }
+// Only recognized designation-event packets are optionally archived in Test 06.
+inline bool shouldArchiveEvent(const PacketType &p,bool captureEnabled,bool rawArchiveEnabled) {
+  return captureEnabled && rawArchiveEnabled && p.category=="designation";
+}
 }

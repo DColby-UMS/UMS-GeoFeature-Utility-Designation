@@ -7,7 +7,6 @@
 #include <QTimer>
 #include <QPointer>
 #include <QDateTime>
-#include <QJsonObject>
 #include <QVariantMap>
 #include <QList>
 #include <qgsvectorlayer.h>
@@ -23,7 +22,7 @@ public:
   Q_INVOKABLE void connectReceiver(const QString &address);
   Q_INVOKABLE void disconnectReceiver();
   Q_INVOKABLE void configureCapture(const QString &sourceCrs, bool altitudeConfirmed, bool enabled);
-  Q_INVOKABLE void setContinuousRecording(bool enabled) { if(!mEnabled) mContinuousRecording=enabled; }
+  Q_INVOKABLE void setRawArchiveEnabled(bool enabled) { if(!mEnabled) mRawArchiveEnabled=enabled; }
   Q_INVOKABLE void setDiagnostics(bool enabled) { mDiagnostics = enabled; }
   Q_PROPERTY(bool connected READ connected NOTIFY connectionChanged)
   Q_PROPERTY(bool armed READ armed NOTIFY armedChanged)
@@ -44,7 +43,7 @@ signals:
   void armedChanged();
   void streamLine(const QString &line);
   void status(const QString &message);
-  void archiveCountsChanged(qint64 rawCount, qint64 telemetryCount);
+  void rawArchiveCountChanged(qint64 rawCount);
   void measurementUpdated(const QString &logNumber);
   void captured(const QString &serial, const QString &logNumber);
 private:
@@ -57,19 +56,18 @@ private:
   bool appendArchive(QgsVectorLayer *layer, QList<QVariantMap> &rows, qint64 &count);
   void stopArchive();
   bool updateOptional(const vivax::Key &key, const vivax::Attributes &attributes);
-  QPointer<QgsVectorLayer> mRawLayer, mTelemetryLayer;
-  QList<QVariantMap> mRawRows, mTelemetryRows;
+  QPointer<QgsVectorLayer> mRawLayer;
+  QList<QVariantMap> mRawRows;
   vivax::ArchiveFramer mArchiveFramer;
   QString mSession, mReceiverAddress;
-  qint64 mSequence=0, mRawCount=0, mTelemetryCount=0;
-  bool mContinuousRecording=false, mArchiveFailed=false;
+  qint64 mSequence=0, mRawCount=0;
+  bool mRawArchiveEnabled=false, mArchiveFailed=false;
   QDateTime mLastFlush;
-  QJsonObject mLatestBackground;
-  std::map<vivax::Key,QJsonObject> mEventContexts;
+  std::map<vivax::Key,QString> mEventReceived;
   std::map<vivax::Key,vivax::Attributes> mOptional;
   std::set<vivax::Key> mSaved;
 
-  bool write(const vivax::Record &record);
+  bool write(const vivax::Record &record, bool &created);
   QBluetoothSocket *mSocket;
   QTimer mTimer;
   QTimer mConnectionTimer;
@@ -77,11 +75,9 @@ private:
   bool mPermissionPending = false;
   quint64 mConnectionAttempt = 0;
   bool mDataReceived = false;
-  vivax::Framer mFramer;
   vivax::Correlator mCorrelator;
   QString mSourceCrs;
   bool mDiagnostics = false;
-  vivax::Framer mDiagnosticFramer;
   bool mEnabled = false;
   bool mAltitudeConfirmed = false;
 };
