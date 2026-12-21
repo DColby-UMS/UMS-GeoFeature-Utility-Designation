@@ -2275,6 +2275,8 @@ Page {
         property var receiver: null
         property string lastStatus: qsTr("Pair the receiver, then connect.")
         property int capturedCount: 0
+        property int rawCount: 0
+        property int telemetryCount: 0
         property string lastLog: ""
         property var streamLines: []
         readonly property bool connected: receiver ? receiver.connected : false
@@ -2289,6 +2291,7 @@ Page {
             try {
               receiver = Qt.createQmlObject('import org.qfield.core; QfVivaxReceiver {}', designationPanel, 'VivaxDesignationReceiver');
               receiver.setDiagnostics(designationMonitor.checked);
+              receiver.setContinuousRecording(continuousRecording.checked);
             } catch (error) { lastStatus = qsTr("Bluetooth support unavailable: %1").arg(error); }
           }
         }
@@ -2296,6 +2299,13 @@ Page {
           target: designationPanel.receiver
           function onStatus(message) { designationPanel.lastStatus = message; }
           function onStreamLine(line) { designationPanel.streamLines = designationPanel.streamLines.concat([line]).slice(-20); }
+          function onArchiveCountsChanged(rawCount, telemetryCount) {
+            designationPanel.rawCount = rawCount;
+            designationPanel.telemetryCount = telemetryCount;
+          }
+          function onMeasurementUpdated(logNumber) {
+            designationPanel.lastStatus = qsTr("Additional measurement saved for log %1").arg(logNumber);
+          }
           function onCaptured(serial, logNumber) {
             designationPanel.capturedCount++;
             designationPanel.lastLog = logNumber;
@@ -2327,7 +2337,7 @@ Page {
             spacing: 10
 
             Label {
-              text: qsTr("Vivax vLoc3-RTK Pro")
+              text: qsTr("Vivax vLoc3-RTK Pro · Test 04")
               font.bold: true
               Layout.fillWidth: true
             }
@@ -2350,7 +2360,7 @@ Page {
             Label {
               Layout.fillWidth: true
               wrapMode: Text.WordWrap
-              text: designationPanel.connected ? (designationPanel.receiver.dataReceived ? qsTr("Data: received during this connection") : qsTr("Data: waiting for receiver transmission")) : qsTr("Data: not connected")
+              text: designationPanel.connected ? (designationPanel.receiver.dataReceived ? qsTr("Data received · awaiting designation event") : qsTr("Connected · awaiting receiver data")) : qsTr("Data: not connected")
               color: designationPanel.connected && designationPanel.receiver.dataReceived ? "#68bd38" : QfTheme.secondaryTextColor
             }
             Label {
@@ -2434,7 +2444,7 @@ Page {
               Layout.fillWidth: true
             }
             Label {
-              text: qsTr("Target: Designation Points · 46 protocol attributes")
+              text: qsTr("Target: Designation Points · 48 protocol attributes + capture metadata")
               wrapMode: Text.WordWrap
               Layout.fillWidth: true
             }
@@ -2444,7 +2454,7 @@ Page {
             }
             TextField {
               id: designationCrs
-              placeholderText: qsTr("EPSG code (confirm receiver datum)")
+              placeholderText: qsTr("e.g. 4326 or EPSG:4326 (verify receiver datum)")
               Layout.fillWidth: true
               enabled: !!designationPanel.receiver && !designationPanel.armed
               inputMethodHints: Qt.ImhNoPredictiveText
@@ -2468,6 +2478,22 @@ Page {
               wrapMode: Text.WordWrap
               color: QfTheme.secondaryTextColor
             }
+            CheckBox {
+              id: continuousRecording
+              text: qsTr("Record continuous GNSS and guidance telemetry")
+              checked: true
+              enabled: !!designationPanel.receiver && !designationPanel.armed
+              Layout.fillWidth: true
+              onToggled: {
+                if (designationPanel.receiver) designationPanel.receiver.setContinuousRecording(checked);
+              }
+            }
+            Label {
+              text: qsTr("All designation messages are archived during capture. Continuous recording adds background messages and can substantially increase project size.")
+              Layout.fillWidth: true
+              wrapMode: Text.WordWrap
+              color: QfTheme.secondaryTextColor
+            }
             QfButton {
               Layout.fillWidth: true
               text: designationPanel.armed ? qsTr("Stop automatic capture") : qsTr("Enable automatic capture")
@@ -2484,6 +2510,11 @@ Page {
               text: qsTr("Points saved: %1 | Last log: %2").arg(designationPanel.capturedCount).arg(designationPanel.lastLog || "—")
               wrapMode: Text.WordWrap
               Layout.fillWidth: true
+            }
+            Label {
+              text: qsTr("Session archive: %1 raw records | %2 telemetry records").arg(designationPanel.rawCount).arg(designationPanel.telemetryCount)
+              Layout.fillWidth: true
+              wrapMode: Text.WordWrap
             }
             Label {
               text: designationPanel.lastStatus
@@ -2508,7 +2539,7 @@ Page {
             }
             Label {
               visible: designationMonitor.checked
-              text: designationPanel.streamLines.length > 0 ? designationPanel.streamLines.join("\n") : qsTr("No log messages received yet.")
+              text: designationPanel.streamLines.length > 0 ? designationPanel.streamLines.join("\n") : qsTr("No designation messages received yet.")
               wrapMode: Text.WrapAnywhere
               Layout.fillWidth: true
             }
