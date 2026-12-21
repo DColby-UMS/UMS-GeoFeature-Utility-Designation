@@ -2564,6 +2564,65 @@ ApplicationWindow {
       }
     }
 
+    // Field shortcut: the displayed state is bound to the existing Bluetooth receiver.
+    // This does not create another connection or replace QField's positioning controls.
+    Button {
+      id: designationCaptureMapButton
+      objectName: "designationCaptureMapButton"
+
+      visible: qfieldSettings.designationMapVisible && projectInfo.filePath !== '' && mapCanvasMap.isEnabled && !screenLocker.enabled && !locatorItem.searchFieldVisible
+      enabled: !qfieldSettings.designationConnecting
+      anchors.horizontalCenter: parent.horizontalCenter
+      anchors.horizontalCenterOffset: (mainWindow.sceneLeftMargin - mainWindow.sceneRightMargin) / 2
+      y: Math.max(mainMenuBar.y + mainMenuBar.height, locatorItem.y + locatorItem.height, titleDecorationBackground.visible ? titleDecorationBackground.y + titleDecorationBackground.height : 0) + 4
+      width: Math.max(0, Math.min(252, parent.width - mainWindow.sceneLeftMargin - mainWindow.sceneRightMargin - 16))
+      height: 48
+      z: 9
+      padding: 10
+      font: QfTheme.strongFont
+
+      text: qfieldSettings.designationArmed ? qsTr("Auto designation: ON") :
+        qfieldSettings.designationConnecting ? qsTr("Designation: connecting") :
+        !qfieldSettings.designationConnected ? qsTr("Designation: disconnected") :
+        qfieldSettings.designationCanToggle ? qsTr("Auto designation: OFF") :
+        qsTr("Designation: OFF · set up")
+
+      Accessible.name: text
+      Accessible.description: !qfieldSettings.designationCanToggle ? qsTr("Open designation settings") :
+        qfieldSettings.designationArmed ? qsTr("Stop automatic designation capture") : qsTr("Enable automatic designation capture")
+
+      contentItem: Text {
+        text: designationCaptureMapButton.text
+        font: designationCaptureMapButton.font
+        color: qfieldSettings.designationArmed || qfieldSettings.designationConnecting ? "#17210e" : "white"
+        horizontalAlignment: Text.AlignHCenter
+        verticalAlignment: Text.AlignVCenter
+        elide: Text.ElideRight
+      }
+
+      background: Rectangle {
+        radius: height / 2
+        color: {
+          const base = qfieldSettings.designationArmed ? "#84cc43" :
+            qfieldSettings.designationConnecting ? "#e5ae41" :
+            !qfieldSettings.designationConnected ? "#a33f3b" : "#424b50";
+          return designationCaptureMapButton.down ? Qt.darker(base, 1.15) : base;
+        }
+        border.width: 1
+        border.color: "#829095"
+      }
+
+      onClicked: {
+        if (qfieldSettings.designationCanToggle) {
+          qfieldSettings.toggleDesignationCapture();
+          // Use the receiver's actual result, including validation/storage failures.
+          displayToast(qfieldSettings.designationStatus);
+        } else {
+          qfieldSettings.openDesignationSettings();
+        }
+      }
+    }
+
     Column {
       id: mainToolbar
       objectName: "mainToolbar"
@@ -5060,6 +5119,7 @@ ApplicationWindow {
     }
 
     function onLoadProjectTriggered(path, name) {
+      qfieldSettings.resetDesignationMapControl();
       projectInfo.filePath = '';
       qfieldAuthRequestHandler.isProjectLoading = true;
       messageLogModel.suppress({

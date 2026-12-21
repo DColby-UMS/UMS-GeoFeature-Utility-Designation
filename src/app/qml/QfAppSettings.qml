@@ -15,6 +15,30 @@ Page {
 
   property alias currentPanel: bar.currentIndex
 
+  // Map and settings share the same persistent Vivax receiver and capture configuration.
+  readonly property bool designationMapVisible: !!designationPanel.receiver && (designationPanel.mapControlRequested || designationPanel.connected || designationPanel.connecting)
+  readonly property bool designationConnected: designationPanel.connected
+  readonly property bool designationConnecting: designationPanel.connecting
+  readonly property bool designationArmed: designationPanel.armed
+  readonly property bool designationCanToggle: !!designationPanel.receiver && (designationPanel.armed || (designationPanel.connected && designationAltitude.checked && designationCrs.text.trim().length > 0))
+  readonly property string designationStatus: designationPanel.lastStatus
+
+  function toggleDesignationCapture() {
+    if (!designationCanToggle)
+      return;
+    designationPanel.receiver.configureCapture(designationCrs.text, designationAltitude.checked, !designationPanel.armed);
+  }
+
+  function openDesignationSettings() {
+    reset();
+    currentPanel = 3;
+    visible = true;
+  }
+
+  function resetDesignationMapControl() {
+    designationPanel.mapControlRequested = false;
+  }
+
   property alias showScaleBar: registry.showScaleBar
   property alias showZoomControls: registry.showZoomControls
   property alias fullScreenIdentifyView: registry.fullScreenIdentifyView
@@ -2273,6 +2297,7 @@ Page {
       Item {
         id: designationPanel
         property var receiver: null
+        property bool mapControlRequested: false
         property string lastStatus: qsTr("Pair the receiver, then connect.")
         property int capturedCount: 0
         property int rawCount: 0
@@ -2337,7 +2362,7 @@ Page {
             spacing: 10
 
             Label {
-              text: qsTr("Vivax vLoc3-RTK Pro · Test 04")
+              text: qsTr("Vivax vLoc3-RTK Pro · Test 05")
               font.bold: true
               Layout.fillWidth: true
             }
@@ -2422,6 +2447,7 @@ Page {
                 enabled: !!designationPanel.receiver && !designationPanel.connected && !designationPanel.connecting && !designationPanel.scanning && designationAddress.text.trim().length > 0
                 onClicked: {
                   designationPanel.streamLines = [];
+                  designationPanel.mapControlRequested = true;
                   designationPanel.receiver.connectReceiver(designationAddress.text);
                 }
               }
@@ -2497,8 +2523,8 @@ Page {
             QfButton {
               Layout.fillWidth: true
               text: designationPanel.armed ? qsTr("Stop automatic capture") : qsTr("Enable automatic capture")
-              enabled: !!designationPanel.receiver && (designationPanel.armed || (designationPanel.connected && designationAltitude.checked && designationCrs.text.trim().length > 0))
-              onClicked: designationPanel.receiver.configureCapture(designationCrs.text, designationAltitude.checked, !designationPanel.armed)
+              enabled: page.designationCanToggle
+              onClicked: page.toggleDesignationCapture()
             }
             Label {
               Layout.fillWidth: true
