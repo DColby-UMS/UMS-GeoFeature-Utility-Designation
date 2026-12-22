@@ -80,7 +80,7 @@ jobs:
           sdkmanager "ndk;$ANDROID_NDK_VERSION" "build-tools;$ANDROID_BUILD_TOOLS_VERSION"
 
       - name: 💎 Setup ruby
-        uses: ruby/setup-ruby@v1.343.0
+        uses: ruby/setup-ruby@v1.349.0
         with:
           ruby-version: '3.4' # Not needed with a .ruby-version file
           bundler-cache: true # runs 'bundle install' and caches installed gems automatically
@@ -114,7 +114,7 @@ jobs:
           rm /tmp/cmakeinstall.sh
 
       - name: Set up Gradle cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.11.1'
 
@@ -127,7 +127,7 @@ jobs:
         run: mkdir -p /home/runner/vcpkg-cache
 
       - name: Restore vcpkg binary cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: /home/runner/vcpkg-cache
           key: vcpkg-android-${{ matrix.triplet }}-${{ github.sha }}
@@ -175,7 +175,7 @@ jobs:
 
       - name: Save vcpkg binary cache
         if: ${{ !cancelled() }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: /home/runner/vcpkg-cache
           key: vcpkg-android-${{ matrix.triplet }}-${{ github.sha }}
