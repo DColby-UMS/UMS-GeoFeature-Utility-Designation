@@ -2674,7 +2674,7 @@ Page {
   }
 
   header: QfPageHeader {
-    title: qsTr("%1 Settings").arg(Qfield.name)
+    title: qsTr("%1 Settings").arg(mainWindow.geofeatureDisplayName)
 
     showBackButton: true
     showApplyButton: false

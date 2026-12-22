@@ -161,7 +161,8 @@ jobs:
                 -D APK_VERSION_CODE="${APK_VERSION_CODE}" \
                 -D APP_VERSION_STR="${APP_VERSION_STR}" \
                 -D APP_PACKAGE_NAME="qfield_designation_test" \
-                -D APP_ICON="${APP_ICON}" \
+                -D APP_ICON="geofeature_logo" \
+                -D APP_ICON_PATH="${{ github.workspace }}/images/icons" \
                 -D APP_NAME="QField Designation Test" \
                 -D NUGET_USERNAME="${CACHE_USER:-opengisch}" \
                 -D NUGET_TOKEN="${CACHE_TOKEN}" \
@@ -213,7 +214,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/designation-apk"
           apk=$(find "$CMAKE_BUILD_DIR/src/app/android-build/build/outputs/apk" -name '*.apk' -type f | head -n 1)
           test -n "$apk"
-          out="$RUNNER_TEMP/designation-apk/QField-Designation-Test.apk"
+          out="$RUNNER_TEMP/designation-apk/UMS-GeoFeature-Mobile-Beta_v1.0.apk"
           if "$tools_dir/apksigner" verify "$apk"; then
             cp "$apk" "$out"
           else
@@ -221,10 +222,11 @@ jobs:
             "$tools_dir/zipalign" -P 16 -f 4 "$apk" "$RUNNER_TEMP/aligned.apk"
             "$tools_dir/apksigner" sign --ks "$RUNNER_TEMP/test.jks" --ks-pass pass:android --key-pass pass:android --out "$out" "$RUNNER_TEMP/aligned.apk"
           fi
-          "$tools_dir/apksigner" verify "$out"
+          "$tools_dir/apksigner" verify --print-certs "$out" > "$RUNNER_TEMP/designation-apk/signing-certificate.txt"
           "$tools_dir/aapt" dump badging "$out" > "$RUNNER_TEMP/designation-apk/badging.txt"
           grep -F "package: name='ch.opengis.qfield_designation_test'" "$RUNNER_TEMP/designation-apk/badging.txt"
           grep -F "arm64-v8a" "$RUNNER_TEMP/designation-apk/badging.txt"
+          grep -F "application-label:'UMS GeoFeature Mobile'" "$RUNNER_TEMP/designation-apk/badging.txt"
       - name: Upload test APK
         uses: actions/upload-artifact@v7
         with:

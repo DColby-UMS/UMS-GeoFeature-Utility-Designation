@@ -118,6 +118,7 @@ function(create_executable)
   set(QFIELD_SOURCES
       main.cpp ${RESOURCES} ${CMAKE_SOURCE_DIR}/images/images.qrc
       ${CMAKE_BINARY_DIR}/images/logo.qrc
+      ${CMAKE_SOURCE_DIR}/images/branding/branding.qrc
       ${CMAKE_BINARY_DIR}/resources/resources.qrc ${ICON_SRC})
 
   if(ANDROID)

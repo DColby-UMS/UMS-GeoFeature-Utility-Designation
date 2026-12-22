@@ -84,7 +84,7 @@ Item {
                 links += ' <a href="https://github.com/opengisch/QField/releases/tag/' + Qfield.version + '">' + Qfield.version + '</a>';
               }
 
-              let title = Qfield.name;
+              let title = mainWindow.geofeatureDisplayName + "<br>" + mainWindow.geofeatureRelease;
               if (Qfield.name === "QField") {
                 title += "<br>" + Qfield.versionString + " (" + links + ")";
               } else {
@@ -152,7 +152,7 @@ Item {
         let isDesktopPlatform = Qt.platform.os !== "ios" && Qt.platform.os !== "android";
         let dataDirs = platformUtilities.appDataDirs();
         if (dataDirs.length > 0) {
-          label = dataDirs.length > 1 ? qsTr('%1 app directories').arg(Qfield.name) : qsTr('%1 app directory').arg(Qfield.name);
+          label = dataDirs.length > 1 ? qsTr('%1 app directories').arg(mainWindow.geofeatureDisplayName) : qsTr('%1 app directory').arg(mainWindow.geofeatureDisplayName);
           for (let dataDir of dataDirs) {
             if (isDesktopPlatform) {
               label += '<br><a href="' + QfUrlUtils.fromString(dataDir) + '">' + dataDir + '</a>';

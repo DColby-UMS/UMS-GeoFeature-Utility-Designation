@@ -53,6 +53,31 @@ ApplicationWindow {
   Material.accent: QfTheme.mainColor
 
   property bool sceneLoaded: false
+
+  // Visible branding only; keep QField's internal application name and settings namespace.
+  readonly property string geofeatureDisplayName: "UMS GeoFeature Mobile"
+  readonly property string geofeatureRelease: "Beta_v1.0"
+
+  // QField already sets sceneLoaded after its first-render initialization.
+  // Do not delay field access or block a ready application with a cosmetic timer.
+  Loader {
+    id: geofeatureStartupArtwork
+    parent: mainWindow.contentItem
+    anchors.fill: parent
+    z: 10000
+    active: Qt.platform.os === "android" && !mainWindow.sceneLoaded
+    visible: active
+    sourceComponent: Rectangle {
+      color: "#061C30"
+      Image {
+        anchors.fill: parent
+        source: width > height ? "qrc:/branding/landscape.png" : "qrc:/branding/portrait.png"
+        fillMode: Image.PreserveAspectFit
+        asynchronous: false
+        cache: true
+      }
+    }
+  }
   property bool sceneBorderless: false
   property double sceneTopMargin: SafeArea.margins.top
   property double sceneBottomMargin: SafeArea.margins.bottom
@@ -4195,7 +4220,7 @@ ApplicationWindow {
     }
 
     MenuItem {
-      text: qsTr("About %1").arg(Qfield.name)
+      text: qsTr("About %1").arg(mainWindow.geofeatureDisplayName)
 
       font: QfTheme.defaultFont
       icon.source: Qfield.name === "QField" ? QfTheme.getThemeVectorIcon("ic_qfield_black_24dp") : ""
@@ -6034,7 +6059,7 @@ ApplicationWindow {
       Label {
         width: parent.width
         wrapMode: Text.WordWrap
-        text: qsTr("Do you want to import <b>%1</b> from <b>%2</b> into %3?").arg(importPermissionDialog.fileName).arg(importPermissionDialog.serverName).arg(Qfield.name)
+        text: qsTr("Do you want to import <b>%1</b> from <b>%2</b> into %3?").arg(importPermissionDialog.fileName).arg(importPermissionDialog.serverName).arg(mainWindow.geofeatureDisplayName)
       }
     }
 

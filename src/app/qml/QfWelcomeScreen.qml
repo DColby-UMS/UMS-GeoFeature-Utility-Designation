@@ -126,10 +126,10 @@ Page {
 
           Layout.fillWidth: true
 
-          font.pointSize: welcomeScreenLogo.imageSize * 0.5
+          font.pointSize: welcomeScreenLogo.imageSize * 0.42
           font.bold: true
           color: QfTheme.mainTextColor
-          text: Qfield.name
+          text: mainWindow.geofeatureDisplayName
           wrapMode: Text.WordWrap
         }
 
@@ -151,7 +151,7 @@ Page {
         Layout.maximumWidth: 410
 
         QfWelcomeCard.Panel {
-          message: qsTr("%1 can display its latest news and useful tips on launch.").arg(Qfield.name)
+          message: qsTr("%1 can display its latest news and useful tips on launch.").arg(mainWindow.geofeatureDisplayName)
 
           QfButton {
             Layout.fillWidth: true
@@ -280,7 +280,7 @@ Page {
         QfWelcomeCard.Panel {
           id: intro
           closable: true
-          title: qsTr("How's %1 working for you?").arg(Qfield.name)
+          title: qsTr("How's %1 working for you?").arg(mainWindow.geofeatureDisplayName)
 
           QfButton {
             Layout.fillWidth: true
@@ -359,7 +359,7 @@ Page {
 
         QfWelcomeCard.Panel {
           id: collectionIntro
-          message: qsTr("To improve stability for everyone, %1 collects and sends anonymized metrics.").arg(Qfield.name)
+          message: qsTr("To improve stability for everyone, %1 collects and sends anonymized metrics.").arg(mainWindow.geofeatureDisplayName)
 
           QfButton {
             Layout.fillWidth: true
