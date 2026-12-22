@@ -190,14 +190,14 @@ void QfVivaxReceiver::startLine(const QString &sourceCrs,const QString &vertical
   const QgsCoordinateReferenceSystem source(normalizedCrs(sourceCrs));
   if(!source.isValid()||!source.isGeographic()) { emit status(QStringLiteral("Enter a valid geographic source CRS")); return; }
   auto *points=findLayer(QStringLiteral("Designation Points"));
-  auto *lines=findLayer(QStringLiteral("Designated Line"));
+  auto *lines=findLayer(QStringLiteral("Designation Lines"));
   const QStringList pointFields{"marker_type","marker_scaled_signal","marker_depth_mm","capture_session","captured_utc","source_crs","context_json",
       "utility_type","line_id","line_uuid","point_sequence","antenna_height_m","ground_elevation_m","utility_elevation_m","depth_valid"};
   const QStringList lineFields{"line_id","line_uuid","utility_type","point_count","created_utc","completed_utc"};
   if(!hasFields(points,pointFields)||!hasFields(lines,lineFields)||
      points->wkbType()!=Qgis::WkbType::PointZ||lines->wkbType()!=Qgis::WkbType::LineStringZ||
      !points->crs().isValid()||points->crs()!=lines->crs()) {
-    emit status(QStringLiteral("Use Test 08 Designation Points (PointZ) and Designated Line (LineStringZ), matching CRS, writable and no active edits")); return;
+    emit status(QStringLiteral("Use Designation Points (PointZ) and Designation Lines (LineStringZ), matching CRS, writable and no active edits")); return;
   }
   for(const auto &[type,fields]:vivax::schema) for(const auto &field:fields) {
     if(points->fields().indexFromName(QString::fromLatin1(field.name))<0) {
@@ -228,7 +228,7 @@ void QfVivaxReceiver::startLine(const QString &sourceCrs,const QString &vertical
   mLineUuid=QUuid::createUuid().toString(QUuid::WithoutBraces);
   mPointLayer=points; mLineLayer=lines; mUtility=utility;
   mVerticalReference=verticalReference.trimmed(); mAntennaOffset=offset;
-  mLineStarted=utcNow(); mLinePointCount=0;
+  mLineStarted=utcNow(); mLinePointCount=0; mLineUnknownDepthCount=0;
   mSession=QUuid::createUuid().toString(QUuid::WithoutBraces);
   mSequence=0; mRawCount=0; mLastFlush=QDateTime::currentDateTimeUtc();
   mEventArchive.reset(); mCorrelator.reset(); mArchiveFramer.discardPartial();
@@ -257,8 +257,8 @@ void QfVivaxReceiver::endLine(bool completed)
   stopArchive();
   mPointLayer=nullptr; mLineLayer=nullptr;
   if(wasEnabled) emit armedChanged();
-  if(completed && archiveOk && lineOk) emit status(QStringLiteral("Line %1 stopped (%2 valid vertices)%3")
-      .arg(mLineId).arg(mLinePointCount).arg(incomplete?QStringLiteral("; incomplete receiver logs discarded"):QString()));
+  if(completed && archiveOk && lineOk) emit status(QStringLiteral("Line %1 stopped (%2 vertices; %3 unknown depth)%4")
+      .arg(mLineId).arg(mLinePointCount).arg(mLineUnknownDepthCount).arg(incomplete?QStringLiteral("; incomplete receiver logs discarded"):QString()));
   // On error, retain the specific failure status, not a misleading success.
 }
 void QfVivaxReceiver::feed(const QByteArray &bytes)
@@ -295,7 +295,7 @@ void QfVivaxReceiver::handleFrame(const vivax::Frame &frame)
   std::optional<vivax::Key> key;
   if(kind.category=="designation") {
     try {
-      message=vivax::parse(line);
+      message=vivax::parseLineMessage(line);
       key=vivax::Key{std::get<std::string>(message->attributes.at("designator_serial")),std::get<std::int64_t>(message->attributes.at("log_number"))};
       serial=QString::fromStdString(key->first);
       log=QVariant::fromValue(static_cast<qlonglong>(key->second));
@@ -383,15 +383,36 @@ bool QfVivaxReceiver::syncLine(bool completed)
   std::map<qint64,QgsPoint> ordered;
   auto pit=points->getFeatures(QgsFeatureRequest().setFilterExpression(filter));
   QgsFeature point;
+  int unknownDepthCount=0;
   while(pit.nextFeature(point)) {
-    if(point.attribute("depth_valid").toInt()!=1) continue;
+    const auto valid=point.attribute("depth_valid");
+    const auto depth=point.attribute("depth_m");
+    bool numericDepth=false;
+    const double depthValue=depth.toDouble(&numericDepth);
+    const bool unknown=!QgsVariantUtils::isNull(valid)&&valid.toInt()==0&&
+      (QgsVariantUtils::isNull(depth)||(numericDepth&&depthValue==0.0))&&
+      QgsVariantUtils::isNull(point.attribute("utility_elevation_m"));
+    if(valid.toInt()!=1&&!unknown) {
+      if(!point.hasGeometry()) continue; // historical invalid-depth record
+      pit.close(); return fail(QStringLiteral("Unexpected unverified depth geometry"));
+    }
     const auto geom=point.geometry();
     const auto *p=dynamic_cast<const QgsPoint *>(geom.constGet());
     const auto seq=point.attribute("point_sequence").toLongLong();
     if(!p||!std::isfinite(p->x())||!std::isfinite(p->y())||!std::isfinite(p->z())||
        seq<=0||!ordered.emplace(seq,*p).second) { pit.close();return fail(QStringLiteral("Invalid or repeated PointZ sequence")); }
+    if(unknown) {
+      bool groundOk=false;
+      const auto ground=point.attribute("ground_elevation_m");
+      const double groundZ=ground.toDouble(&groundOk);
+      if(QgsVariantUtils::isNull(ground)||!groundOk||!std::isfinite(groundZ)||std::abs(p->z()-groundZ)>1e-6) {
+        pit.close(); return fail(QStringLiteral("Unknown-depth vertex must use its ground elevation"));
+      }
+      ++unknownDepthCount;
+    }
   }
   pit.close();
+  if(ordered.size()!=static_cast<std::size_t>(mLinePointCount)) return fail(QStringLiteral("Point count mismatch"));
   if(ordered.size()<2) return true; // a single point is intentionally not a line
   QgsPointSequence vertices;
   for(const auto &[seq,p]:ordered) vertices.append(p);
@@ -410,6 +431,9 @@ bool QfVivaxReceiver::syncLine(bool completed)
     if(idx<0) return fail(QStringLiteral("Line schema changed"));
     attrs.insert(idx,i.value());
   }
+  // Optional quality summary; existing GeoPackages without this field still work.
+  const int unknownIndex=lines->fields().indexFromName("unknown_depth_count");
+  if(unknownIndex>=0) attrs.insert(unknownIndex,unknownDepthCount);
   if(!lines->startEditing()) return fail(QStringLiteral("Cannot start line editing"));
   bool ok=false;
   if(exists) ok=lines->changeGeometry(existing.id(),geometry)&&lines->changeAttributeValues(existing.id(),attrs);
@@ -438,24 +462,27 @@ void QfVivaxReceiver::process(bool finish)
     if(!mEnabled) break;
     try {
       if(!flushArchive()) { endLine(false); return; }
-      bool created=false,invalidDepth=false;
-      if(!write(event,created,invalidDepth)) { endLine(false); return; }
+      bool created=false,invalidDepth=false,unknownDepth=false;
+      if(!write(event,created,invalidDepth,unknownDepth)) { endLine(false); return; }
       if(created) {
         if(invalidDepth) {
-          emit status(QStringLiteral("Invalid or zero depth; measurement saved without geometry. Line stopped; start a new line after review."));
+          emit status(QStringLiteral("Invalid depth; measurement saved without geometry. Line stopped; start a new line after review."));
           endLine(false); return;
         }
-        ++mLinePointCount; emit lineChanged();
+        ++mLinePointCount;
+        if(unknownDepth) ++mLineUnknownDepthCount;
+        emit lineChanged();
         if(!syncLine(false)) { endLine(false); return; }
         emit captured(QString::fromStdString(event.record.key.first),QString::number(static_cast<qlonglong>(event.record.key.second)));
+        if(unknownDepth) emit status(QStringLiteral("Unknown depth: point and line vertex saved at ground elevation (placeholder)"));
       }
     } catch(const std::exception &e) { emit status(QString::fromUtf8(e.what())); endLine(false); return; }
   }
 }
-bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &invalidDepth)
+bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &invalidDepth, bool &unknownDepth)
 {
   const auto &record=event.record;
-  created=false; invalidDepth=false;
+  created=false; invalidDepth=false; unknownDepth=false;
   if(!mEnabled) return false;
   auto fail=[this](const QString &s){ emit status(s); return false; };
   if(!mAltitudeConfirmed) return fail(QStringLiteral("Confirm source altitude reference before capture"));
@@ -476,8 +503,10 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
   if(!source.isValid() || !source.isGeographic() || !layer->crs().isValid()) return fail(QStringLiteral("Valid geographic source and target CRS required"));
   // Explicit verified vertical reference/offset; keep raw altitude/depth unchanged.
   const auto p=vivax::position(record.attributes,"gps_");
-  const auto vertical=vivax::estimateElevation(p.alt,mAntennaOffset,std::get<double>(record.attributes.at("depth_m")));
-  invalidDepth=!vertical.utility.has_value();
+  const auto depth=vivax::measuredDepth(record.attributes);
+  const auto vertical=vivax::estimateElevation(p.alt,mAntennaOffset,depth);
+  unknownDepth=vertical.unknownDepth;
+  invalidDepth=!vertical.geometryElevation().has_value();
   QgsCoordinateTransform transform(source,layer->crs(),QgsProject::instance());
   QgsPointXY xy;
   try { xy=transform.transform(QgsPointXY(p.lon,p.lat)); }
@@ -505,21 +534,25 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
   iterator.close();
   const QString capturedUtc=QString::fromStdString(event.receivedUtc);
   const QJsonObject context{{"association","receiver_serial_log_gps_date_time"},{"event_received_utc",capturedUtc},
-      {"vertical_reference",mVerticalReference},{"z_method","gps3_minus_verified_offset_minus_em_depth"},
-      {"depth_reference","estimated_em_field_center"}};
+      {"vertical_reference",mVerticalReference},
+      {"z_method",unknownDepth?"ground_elevation_placeholder_unknown_depth":invalidDepth?"no_geometry_invalid_depth":"gps3_minus_verified_offset_minus_em_depth"},
+      {"depth_reference",unknownDepth?"unknown":invalidDepth?"invalid":"estimated_em_field_center"}};
   const QVariantMap extra{{"capture_session",mSession},{"captured_utc",capturedUtc},{"source_crs",mSourceCrs},{"context_json",compactJson(context)},
       {"utility_type",mUtility},{"line_id",mLineId},{"line_uuid",mLineUuid},{"point_sequence",mLinePointCount+1},
       {"antenna_height_m",mAntennaOffset},{"ground_elevation_m",vertical.ground},
-      {"utility_elevation_m",vertical.utility?QVariant(*vertical.utility):QVariant()},{"depth_valid",invalidDepth?0:1}};
+      {"utility_elevation_m",vertical.utility?QVariant(*vertical.utility):QVariant()},{"depth_valid",vertical.utility?1:0}};
   for(auto i=extra.constBegin();i!=extra.constEnd();++i) {
     const int index=layer->fields().indexFromName(i.key());
     if(index<0) return fail(QStringLiteral("Designation Points schema changed during capture"));
     attrs.insert(index,i.value());
   }
-  // Invalid depth: retain the measurements but do not invent a geometry Z.
+  // Unknown depth uses ground elevation for geometry only. Preserve the
+  // receiver's zero or NULL and the NULL estimated utility elevation.
   QgsGeometry geometry;
-  if(vertical.utility) geometry=QgsGeometry(new QgsPoint(xy.x(),xy.y(),*vertical.utility));
+  if(const auto z=vertical.geometryElevation()) geometry=QgsGeometry(new QgsPoint(xy.x(),xy.y(),*z));
   auto feature=QgsVectorLayerUtils::createFeature(layer,geometry,attrs);
+  if(!depth) feature.setAttribute(layer->fields().indexFromName("depth_m"),QVariant());
+  if(!vertical.utility) feature.setAttribute(layer->fields().indexFromName("utility_elevation_m"),QVariant());
   if(!layer->startEditing()) return fail(QStringLiteral("Cannot start editing"));
   if(!layer->addFeature(feature)){ layer->rollBack(); return fail(QStringLiteral("Cannot add designation point")); }
   if(!layer->commitChanges()){ const auto error=layer->commitErrors().join(QStringLiteral("; ")); layer->rollBack(); return fail(QStringLiteral("Commit failed; capture disabled to prevent duplicate retry: ")+error); }

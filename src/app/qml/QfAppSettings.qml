@@ -26,6 +26,7 @@ Page {
   readonly property string designationStatus: designationPanel.lastStatus
   readonly property string designationLineId: designationPanel.receiver ? designationPanel.receiver.lineId : ""
   readonly property int designationLinePointCount: designationPanel.receiver ? designationPanel.receiver.linePointCount : 0
+  readonly property int designationLineUnknownDepthCount: designationPanel.receiver ? designationPanel.receiver.lineUnknownDepthCount : 0
   property string designationUtilityType: ""
   readonly property var designationUtilityTypes: ["", "Telephone", "FO", "CATV", "Gas", "Water", "Electric", "Traffic Signal", "Street Light", "Sanitary", "Storm", "Irrigation"]
   readonly property var designationUtilityColors: ["#a0a0a0", "#fb8c00", "#fb8c00", "#fb8c00", "#e5c600", "#1976d2", "#e53935", "#e53935", "#e53935", "#2e7d32", "#d946ef", "#00897b"]
@@ -2496,7 +2497,7 @@ Page {
                   Layout.fillWidth: true
                 }
                 Label {
-                  text: qsTr("Targets: Designation Points (PointZ, 60 attributes) + Designated Line (LineStringZ)")
+                  text: qsTr("Targets: Designation Points (PointZ, 60 attributes) + Designation Lines (LineStringZ)")
                   wrapMode: Text.WordWrap
                   Layout.fillWidth: true
                 }
@@ -2562,7 +2563,7 @@ Page {
                 Label {
                   Layout.fillWidth: true
                   font.bold: true
-                  text: designationPanel.armed ? qsTr("Line %1 active · %2 vertices").arg(page.designationLineId).arg(page.designationLinePointCount) : qsTr("No active line")
+                  text: designationPanel.armed ? qsTr("Line %1 active · %2 vertices · %3 unknown depth").arg(page.designationLineId).arg(page.designationLinePointCount).arg(page.designationLineUnknownDepthCount) : qsTr("No active line")
                   color: designationPanel.armed ? "#68bd38" : QfTheme.secondaryTextColor
                 }
                 Label {
@@ -2576,7 +2577,7 @@ Page {
                   Layout.fillWidth: true
                 }
                 Label {
-                  text: qsTr("Each valid log creates a PointZ; two valid points create a LineStringZ. Geometry Z is estimated from verified GPS3 altitude minus antenna offset and EM depth. Zero/invalid depth is retained without geometry and stops the line. Fixed RTK is optional; measured fix required.")
+                  text: qsTr("Each valid log creates a PointZ; two vertices create a LineStringZ. Positive valid depth is subtracted from ground elevation. Zero or NULL depth uses ground elevation as a placeholder Z and continues the line; utility elevation remains unknown. Other invalid depths stop the line. Fixed RTK is optional; measured fix required.")
                   wrapMode: Text.WordWrap
                   Layout.fillWidth: true
                   color: QfTheme.secondaryTextColor

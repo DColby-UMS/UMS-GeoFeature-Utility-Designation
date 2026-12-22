@@ -1,11 +1,36 @@
 #pragma once
 #include "vivax_capture.hpp"
+#include "vivax_telemetry.hpp"
 #include <deque>
 #include <tuple>
 #include <limits>
 #include <algorithm>
 
 namespace vivax {
+// LOC3 depth may be explicitly missing. Validate all other fields with the
+// existing protocol parser, leaving the received raw packet unchanged.
+inline Message parseLineMessage(const std::string &line) {
+  const auto tokens=telemetryTokens(line);
+  if(tokens.size()>6&&tokens[0]=="LOG"&&tokens[1]=="LOC3") {
+    auto depth=tokens[5];
+    std::transform(depth.begin(),depth.end(),depth.begin(),
+                   [](unsigned char c){return static_cast<char>(std::tolower(c));});
+    if(depth.empty()||depth=="null") {
+      std::size_t start=0;
+      for(int i=0;i<5;++i) start=line.find(',',start)+1;
+      const auto end=line.find(',',start);
+      auto message=parse(line.substr(0,start)+"0"+line.substr(end));
+      message.attributes.erase("depth_m");
+      return message;
+    }
+  }
+  return parse(line);
+}
+inline std::optional<double> measuredDepth(const Attributes &attributes) {
+  const auto it=attributes.find("depth_m");
+  if(it==attributes.end()) return std::nullopt;
+  return std::get<double>(it->second);
+}
 using EventKey=std::tuple<std::string,std::int64_t,std::string,std::string>;
 struct LineEvent {
   Record record;
@@ -137,14 +162,23 @@ public:
   }
 };
 
-struct VerticalEstimate { double ground; std::optional<double> utility; };
-inline VerticalEstimate estimateElevation(double gpsAltitude,double antennaOffset,double depth) {
+struct VerticalEstimate {
+  double ground;
+  std::optional<double> utility;
+  bool unknownDepth;
+  std::optional<double> geometryElevation() const {
+    return unknownDepth?std::optional<double>(ground):utility;
+  }
+};
+inline VerticalEstimate estimateElevation(double gpsAltitude,double antennaOffset,std::optional<double> depth) {
   if(!std::isfinite(gpsAltitude)||!std::isfinite(antennaOffset)||antennaOffset<0||antennaOffset>20)
     throw std::invalid_argument("Invalid verified altitude or antenna offset");
   const double ground=gpsAltitude-antennaOffset;
-  // The documented LOC3 depth range is 0-30 m. Zero is ambiguous in this
-  // receiver's observed logs: do not silently interpret it as a buried utility.
-  if(!std::isfinite(depth)||depth<=0||depth>30) return {ground,std::nullopt};
-  return {ground,ground-depth};
+  if(!std::isfinite(ground)) throw std::invalid_argument("Invalid ground elevation");
+  // Keep zero or missing depths in the line using a ground-elevation
+  // placeholder. Never claim an estimated buried utility elevation for them.
+  if(!depth||*depth==0.0) return {ground,std::nullopt,true};
+  if(!std::isfinite(*depth)||*depth<0||*depth>30) return {ground,std::nullopt,false};
+  return {ground,ground-*depth,false};
 }
 }

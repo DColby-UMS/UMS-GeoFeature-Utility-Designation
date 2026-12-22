@@ -58,14 +58,27 @@ ApplicationWindow {
   readonly property string geofeatureDisplayName: "UMS GeoFeature Mobile"
   readonly property string geofeatureRelease: "Beta_v1.0"
 
-  // QField already sets sceneLoaded after its first-render initialization.
-  // Do not delay field access or block a ready application with a cosmetic timer.
+  // Retain the full startup artwork until QField is ready and the user has
+  // had three seconds to see it in the foreground. A tap can dismiss it
+  // once initialization is complete. After dismissal it never reappears on resume.
+  property bool geofeatureSplashFinished: false
+
+  Timer {
+    id: geofeatureSplashTimer
+    interval: 3000
+    repeat: false
+    running: Qt.platform.os === "android" && mainWindow.sceneLoaded &&
+             mainWindow.visible && Qt.application.state === Qt.ApplicationActive &&
+             !mainWindow.geofeatureSplashFinished
+    onTriggered: mainWindow.geofeatureSplashFinished = true
+  }
+
   Loader {
     id: geofeatureStartupArtwork
     parent: mainWindow.contentItem
     anchors.fill: parent
     z: 10000
-    active: Qt.platform.os === "android" && !mainWindow.sceneLoaded
+    active: Qt.platform.os === "android" && !mainWindow.geofeatureSplashFinished
     visible: active
     sourceComponent: Rectangle {
       color: "#061C30"
@@ -75,6 +88,13 @@ ApplicationWindow {
         fillMode: Image.PreserveAspectFit
         asynchronous: false
         cache: true
+      }
+      MouseArea {
+        anchors.fill: parent
+        onClicked: {
+          if (mainWindow.sceneLoaded)
+            mainWindow.geofeatureSplashFinished = true;
+        }
       }
     }
   }
@@ -2622,6 +2642,15 @@ ApplicationWindow {
           text: qfieldSettings.designationArmed ? qsTr("Line %1 · %2 vertices").arg(qfieldSettings.designationLineId).arg(qfieldSettings.designationLinePointCount) :
             qfieldSettings.designationConnecting ? qsTr("Connecting…") :
             qfieldSettings.designationConnected ? qsTr("Designation · ready") : qsTr("Designation · disconnected")
+        }
+        Text {
+          width: parent.width
+          visible: qfieldSettings.designationArmed && qfieldSettings.designationLineUnknownDepthCount > 0
+          horizontalAlignment: Text.AlignHCenter
+          color: "#ffce73"
+          font: QfTheme.defaultFont
+          wrapMode: Text.WordWrap
+          text: qsTr("%1 unknown depth (ground Z)").arg(qfieldSettings.designationLineUnknownDepthCount)
         }
         Row {
           width: parent.width

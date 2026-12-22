@@ -26,8 +26,10 @@ public:
   Q_INVOKABLE void stopLine();
   Q_PROPERTY(QString lineId READ lineId NOTIFY lineChanged)
   Q_PROPERTY(int linePointCount READ linePointCount NOTIFY lineChanged)
+  Q_PROPERTY(int lineUnknownDepthCount READ lineUnknownDepthCount NOTIFY lineChanged)
   QString lineId() const { return mLineId>0?QString::number(mLineId):QString(); }
   int linePointCount() const { return mLinePointCount; }
+  int lineUnknownDepthCount() const { return mLineUnknownDepthCount; }
   Q_INVOKABLE void setRawArchiveEnabled(bool enabled) { if(!mEnabled) mRawArchiveEnabled=enabled; }
   Q_INVOKABLE void setDiagnostics(bool enabled) { mDiagnostics = enabled; }
   Q_PROPERTY(bool connected READ connected NOTIFY connectionChanged)
@@ -76,10 +78,10 @@ private:
   QPointer<QgsVectorLayer> mPointLayer, mLineLayer;
   QString mLineUuid, mUtility, mVerticalReference, mLineStarted;
   qint64 mLineId=0;
-  int mLinePointCount=0;
+  int mLinePointCount=0, mLineUnknownDepthCount=0;
   double mAntennaOffset=0.0;
 
-  bool write(const vivax::LineEvent &event, bool &created, bool &invalidDepth);
+  bool write(const vivax::LineEvent &event, bool &created, bool &invalidDepth, bool &unknownDepth);
   QBluetoothSocket *mSocket;
   QTimer mTimer;
   QTimer mConnectionTimer;
