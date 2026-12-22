@@ -2376,7 +2376,7 @@ Page {
                 width: designationCaptureScroll.availableWidth
                 spacing: 10
                 Label {
-                  text: qsTr("Vivax vLoc3-RTK Pro · Test 06")
+                  text: qsTr("Vivax vLoc3-RTK Pro · Test 07")
                   font.bold: true
                   Layout.fillWidth: true
                 }
@@ -2565,7 +2565,7 @@ Page {
                 }
                 CheckBox {
                   id: designationRawArchive
-                  text: qsTr("Save raw event messages")
+                  text: qsTr("Save full event diagnostics")
                   checked: false
                   enabled: !!designationPanel.receiver && !designationPanel.armed
                   Layout.fillWidth: true
@@ -2574,7 +2574,7 @@ Page {
                   }
                 }
                 Label {
-                  text: qsTr("For troubleshooting only. Requires Vivax Raw Data in the project. Saves designation-event packets only while capture is enabled. No continuous GPS or guidance telemetry.")
+                  text: qsTr("For troubleshooting only. Requires Vivax Raw Data in the project. While capture is enabled, saves all available packets around each receiver log, including GPS, GUIDE and unknown messages (3 seconds before and after). No background telemetry is saved outside these event windows.")
                   Layout.fillWidth: true
                   wrapMode: Text.WordWrap
                   color: QfTheme.secondaryTextColor
@@ -2586,7 +2586,7 @@ Page {
                 }
                 CheckBox {
                   id: designationMonitor
-                  text: qsTr("Show live packet diagnostics (not saved)")
+                  text: qsTr("Show live event packet diagnostics (not saved)")
                   checked: false
                   Layout.fillWidth: true
                   onToggled: {

@@ -58,6 +58,7 @@ private:
   bool updateOptional(const vivax::Key &key, const vivax::Attributes &attributes);
   QPointer<QgsVectorLayer> mRawLayer;
   QList<QVariantMap> mRawRows;
+  vivax::EventArchiveWindow<QVariantMap> mEventArchive;
   vivax::ArchiveFramer mArchiveFramer;
   QString mSession, mReceiverAddress;
   qint64 mSequence=0, mRawCount=0;

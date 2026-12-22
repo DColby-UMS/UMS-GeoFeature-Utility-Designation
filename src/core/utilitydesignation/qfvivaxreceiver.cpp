@@ -112,6 +112,7 @@ void QfVivaxReceiver::setConnectionError(const QString &message) {
 }
 void QfVivaxReceiver::resetStream() {
   mArchiveFramer={};
+  mEventArchive.reset();
   if(mDataReceived) {
     mDataReceived=false;
     emit dataReceivedChanged();
@@ -203,6 +204,7 @@ void QfVivaxReceiver::configureCapture(const QString &sourceCrs, bool altitudeCo
     }
     mSession=QUuid::createUuid().toString(QUuid::WithoutBraces);
     mSequence=0; mRawCount=0;
+    mEventArchive.reset();
     mEventReceived.clear(); mOptional.clear(); mSaved.clear();
     mLastFlush=QDateTime::currentDateTimeUtc();
     emit rawArchiveCountChanged(0);
@@ -238,11 +240,14 @@ void QfVivaxReceiver::handleFrame(const vivax::Frame &frame)
   if(!mEnabled) return;
   const auto line=vivax::trimToken(frame.bytes);
   const auto kind=vivax::classify(line,frame.complete);
-  // Neither normal capture nor optional raw logging stores continuous GUIDE/NMEA.
-  if(vivax::background(kind)) return;
+  // Background/unknown packets never enter point correlation. While optional
+  // archive is enabled they may be retained as diagnostic context around a log.
+  const bool anchor=vivax::isEventAnchor(kind);
+  const bool background=vivax::background(kind);
+  if(!mRawArchiveEnabled && kind.category!="designation") return;
   const auto sequence=++mSequence;
   const auto received=utcNow();
-  QString parseStatus=frame.complete?QStringLiteral("raw_only"):QStringLiteral("fragment");
+  QString parseStatus=!frame.complete?QStringLiteral("fragment"):background?QStringLiteral("background"):QStringLiteral("raw_only");
   QVariant serial,log;
   std::optional<vivax::Message> message;
   std::optional<vivax::Key> key;
@@ -259,12 +264,19 @@ void QfVivaxReceiver::handleFrame(const vivax::Frame &frame)
       emit status(QStringLiteral("%1: %2").arg(QString::fromStdString(kind.type),parseStatus));
     }
   }
-  if(vivax::shouldArchiveEvent(kind,mEnabled,mRawArchiveEnabled)) {
+  if(mRawArchiveEnabled) {
     QVariantMap raw{{"session_id",mSession},{"sequence_no",QVariant::fromValue(sequence)},{"received_utc",received},{"receiver_address",mReceiverAddress},{"message_type",QString::fromStdString(kind.type)},{"category",QString::fromStdString(kind.category)},{"designator_serial",serial},{"log_number",log},{"parse_status",parseStatus}};
     const auto bytes=QByteArray::fromStdString(frame.bytes);
     raw.insert("raw_text",QString::fromUtf8(bytes));
     raw.insert("raw_hex",QString::fromLatin1(bytes.toHex()));
-    mRawRows.append(raw);
+    // Context association is temporal only. Do not assign an event's serial
+    // or log number to unkeyed GUIDE, NMEA, or unknown messages.
+    for(auto &entry:mEventArchive.ingest(std::move(raw),frame.bytes.size(),anchor,
+                                        vivax::Clock::now(),mEnabled)) {
+      if(entry.context)
+        entry.row.insert("parse_status",QStringLiteral("event_context: ")+entry.row.value("parse_status").toString());
+      mRawRows.append(std::move(entry.row));
+    }
   }
   if(message && key) {
     if(mSaved.count(*key)) {
@@ -317,6 +329,7 @@ void QfVivaxReceiver::stopArchive()
   // Do not turn an incomplete frame into an event when capture is turned OFF.
   if(!mSession.isEmpty() && !mArchiveFailed) flushArchive();
   mRawLayer=nullptr;
+  mEventArchive.reset();
   mSession.clear(); mEventReceived.clear(); mOptional.clear(); mSaved.clear();
   mCorrelator.reset();
   mArchiveFramer.discardPartial();

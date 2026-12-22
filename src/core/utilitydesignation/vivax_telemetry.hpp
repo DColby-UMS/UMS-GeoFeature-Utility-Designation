@@ -3,6 +3,9 @@
 #include <vector>
 #include <utility>
 #include <cctype>
+#include <chrono>
+#include <deque>
+#include <optional>
 
 namespace vivax {
 inline std::string trimToken(const std::string &s) {
@@ -74,8 +77,59 @@ inline PacketType classify(const std::string &line, bool complete=true) {
 }
 inline bool background(const PacketType &p) { return p.category=="nmea"||p.category=="guidance"; }
 inline bool archivePacket(const PacketType &p,bool continuous) { return continuous||!background(p); }
-// Only recognized designation-event packets are optionally archived in Test 06.
-inline bool shouldArchiveEvent(const PacketType &p,bool captureEnabled,bool rawArchiveEnabled) {
-  return captureEnabled && rawArchiveEnabled && p.category=="designation";
+// Recognize documented button-log families even when their payload is not
+// understood by the Format 3 point parser. Unknown messages are context only.
+inline bool isEventAnchor(const PacketType &p) {
+  if(p.category=="designation") return true;
+  if(p.category!="other_obp") return false;
+  return p.type=="LOC"||p.type=="LOC1"||p.type=="LOC2"||
+         p.type=="GPS"||p.type=="LFFF"||p.type=="LFFF1"||p.type=="ML_DEPTH";
 }
+
+// Optional diagnostic archive: keep a bounded rolling pre-event buffer in RAM.
+// Only a known log packet releases it; continue preserving all frames for a
+// short period after the last known event packet. Overlapping windows share
+// rows (no duplicate sequence numbers). Never infer a GPS/marker association
+// or create a point from these time-adjacent diagnostic packets.
+template<class Row> class EventArchiveWindow {
+  using Clock=std::chrono::steady_clock;
+  struct Entry { Clock::time_point received; Row row; std::size_t bytes; };
+  std::deque<Entry> pending;
+  std::size_t pendingBytes=0;
+  std::optional<Clock::time_point> until;
+  static constexpr auto span=std::chrono::seconds(3);
+  static constexpr std::size_t maxFrames=512, maxBytes=2*1024*1024;
+  void popOldest() {
+    pendingBytes-=pending.front().bytes;
+    pending.pop_front();
+  }
+public:
+  struct Output { Row row; bool context; };
+  void reset() { pending.clear(); pendingBytes=0; until.reset(); }
+  std::vector<Output> ingest(Row row, std::size_t bytes, bool anchor,
+                             Clock::time_point now, bool enabled) {
+    std::vector<Output> out;
+    if(!enabled) { reset(); return out; }
+    while(!pending.empty() && now-pending.front().received>span) popOldest();
+    if(anchor) {
+      while(!pending.empty()) {
+        out.push_back({std::move(pending.front().row),true});
+        popOldest();
+      }
+      until=now+span;
+      out.push_back({std::move(row),false});
+    } else if(until && now<=*until) {
+      out.push_back({std::move(row),true});
+    } else {
+      until.reset();
+      if(bytes<=maxBytes) {
+        while(!pending.empty() && (pending.size()>=maxFrames || pendingBytes+bytes>maxBytes))
+          popOldest();
+        pending.push_back({now,std::move(row),bytes});
+        pendingBytes+=bytes;
+      }
+    }
+    return out;
+  }
+};
 }
