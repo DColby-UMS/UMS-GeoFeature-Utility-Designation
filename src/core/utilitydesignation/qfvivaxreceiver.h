@@ -11,7 +11,7 @@
 #include <QList>
 #include <qgsvectorlayer.h>
 #include "vivax_telemetry.hpp"
-#include "vivax_capture.hpp"
+#include "vivax_line_capture.hpp"
 
 // Prototype: explicitly configure source CRS and confirm altitude reference before writing.
 class QfVivaxReceiver : public QObject
@@ -21,7 +21,13 @@ public:
   explicit QfVivaxReceiver(QObject *parent = nullptr);
   Q_INVOKABLE void connectReceiver(const QString &address);
   Q_INVOKABLE void disconnectReceiver();
-  Q_INVOKABLE void configureCapture(const QString &sourceCrs, bool altitudeConfirmed, bool enabled);
+  Q_INVOKABLE void startLine(const QString &sourceCrs, const QString &verticalReference,
+                              const QString &antennaOffset, bool altitudeConfirmed, const QString &utility);
+  Q_INVOKABLE void stopLine();
+  Q_PROPERTY(QString lineId READ lineId NOTIFY lineChanged)
+  Q_PROPERTY(int linePointCount READ linePointCount NOTIFY lineChanged)
+  QString lineId() const { return mLineId>0?QString::number(mLineId):QString(); }
+  int linePointCount() const { return mLinePointCount; }
   Q_INVOKABLE void setRawArchiveEnabled(bool enabled) { if(!mEnabled) mRawArchiveEnabled=enabled; }
   Q_INVOKABLE void setDiagnostics(bool enabled) { mDiagnostics = enabled; }
   Q_PROPERTY(bool connected READ connected NOTIFY connectionChanged)
@@ -41,6 +47,7 @@ signals:
   void connectionErrorChanged();
   void dataReceivedChanged();
   void armedChanged();
+  void lineChanged();
   void streamLine(const QString &line);
   void status(const QString &message);
   void rawArchiveCountChanged(qint64 rawCount);
@@ -50,12 +57,14 @@ private:
   void setConnectionError(const QString &message);
   void resetStream();
   void feed(const QByteArray &bytes);
-  void process();
+  void process(bool finish=false);
+  void endLine(bool completed);
+  bool syncLine(bool completed);
   void handleFrame(const vivax::Frame &frame);
   bool flushArchive();
   bool appendArchive(QgsVectorLayer *layer, QList<QVariantMap> &rows, qint64 &count);
   void stopArchive();
-  bool updateOptional(const vivax::Key &key, const vivax::Attributes &attributes);
+
   QPointer<QgsVectorLayer> mRawLayer;
   QList<QVariantMap> mRawRows;
   vivax::EventArchiveWindow<QVariantMap> mEventArchive;
@@ -64,11 +73,13 @@ private:
   qint64 mSequence=0, mRawCount=0;
   bool mRawArchiveEnabled=false, mArchiveFailed=false;
   QDateTime mLastFlush;
-  std::map<vivax::Key,QString> mEventReceived;
-  std::map<vivax::Key,vivax::Attributes> mOptional;
-  std::set<vivax::Key> mSaved;
+  QPointer<QgsVectorLayer> mPointLayer, mLineLayer;
+  QString mLineUuid, mUtility, mVerticalReference, mLineStarted;
+  qint64 mLineId=0;
+  int mLinePointCount=0;
+  double mAntennaOffset=0.0;
 
-  bool write(const vivax::Record &record, bool &created);
+  bool write(const vivax::LineEvent &event, bool &created, bool &invalidDepth);
   QBluetoothSocket *mSocket;
   QTimer mTimer;
   QTimer mConnectionTimer;
@@ -76,7 +87,7 @@ private:
   bool mPermissionPending = false;
   quint64 mConnectionAttempt = 0;
   bool mDataReceived = false;
-  vivax::Correlator mCorrelator;
+  vivax::LineEventAssembler mCorrelator;
   QString mSourceCrs;
   bool mDiagnostics = false;
   bool mEnabled = false;

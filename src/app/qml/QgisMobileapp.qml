@@ -2564,61 +2564,89 @@ ApplicationWindow {
       }
     }
 
-    // Field shortcut: the displayed state is bound to the existing Bluetooth receiver.
-    // This does not create another connection or replace QField's positioning controls.
-    Button {
+    // Map-first designation workflow. Utility type stays locked from Start
+    // through Stop; the numeric line ID is assigned by the receiver controller.
+    Rectangle {
       id: designationCaptureMapButton
       objectName: "designationCaptureMapButton"
-
       visible: qfieldSettings.designationMapVisible && projectInfo.filePath !== '' && mapCanvasMap.isEnabled && !screenLocker.enabled && !locatorItem.searchFieldVisible
-      enabled: !qfieldSettings.designationConnecting
       anchors.horizontalCenter: parent.horizontalCenter
       anchors.horizontalCenterOffset: (mainWindow.sceneLeftMargin - mainWindow.sceneRightMargin) / 2
       y: Math.max(mainMenuBar.y + mainMenuBar.height, locatorItem.y + locatorItem.height, titleDecorationBackground.visible ? titleDecorationBackground.y + titleDecorationBackground.height : 0) + 4
-      width: Math.max(0, Math.min(252, parent.width - mainWindow.sceneLeftMargin - mainWindow.sceneRightMargin - 16))
-      height: 48
+      width: Math.max(0, Math.min(320, parent.width - mainWindow.sceneLeftMargin - mainWindow.sceneRightMargin - 104))
+      height: designationToolbarContent.implicitHeight + 12
       z: 9
-      padding: 10
-      font: QfTheme.strongFont
+      radius: 10
+      color: "#252a2d"
+      border.color: qfieldSettings.designationArmed ? "#84cc43" : "#829095"
+      border.width: 1
 
-      text: qfieldSettings.designationArmed ? qsTr("Auto designation: ON") :
-        qfieldSettings.designationConnecting ? qsTr("Designation: connecting") :
-        !qfieldSettings.designationConnected ? qsTr("Designation: disconnected") :
-        qfieldSettings.designationCanToggle ? qsTr("Auto designation: OFF") :
-        qsTr("Designation: OFF · set up")
-
-      Accessible.name: text
-      Accessible.description: !qfieldSettings.designationCanToggle ? qsTr("Open designation settings") :
-        qfieldSettings.designationArmed ? qsTr("Stop automatic designation capture") : qsTr("Enable automatic designation capture")
-
-      contentItem: Text {
-        text: designationCaptureMapButton.text
-        font: designationCaptureMapButton.font
-        color: qfieldSettings.designationArmed || qfieldSettings.designationConnecting ? "#17210e" : "white"
-        horizontalAlignment: Text.AlignHCenter
-        verticalAlignment: Text.AlignVCenter
-        elide: Text.ElideRight
-      }
-
-      background: Rectangle {
-        radius: height / 2
-        color: {
-          const base = qfieldSettings.designationArmed ? "#84cc43" :
-            qfieldSettings.designationConnecting ? "#e5ae41" :
-            !qfieldSettings.designationConnected ? "#a33f3b" : "#424b50";
-          return designationCaptureMapButton.down ? Qt.darker(base, 1.15) : base;
+      Column {
+        id: designationToolbarContent
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.margins: 6
+        spacing: 4
+        Text {
+          width: parent.width
+          horizontalAlignment: Text.AlignHCenter
+          color: qfieldSettings.designationArmed ? "#84cc43" : "white"
+          font: QfTheme.strongFont
+          elide: Text.ElideRight
+          text: qfieldSettings.designationArmed ? qsTr("Line %1 · %2 vertices").arg(qfieldSettings.designationLineId).arg(qfieldSettings.designationLinePointCount) :
+            qfieldSettings.designationConnecting ? qsTr("Connecting…") :
+            qfieldSettings.designationConnected ? qsTr("Designation · ready") : qsTr("Designation · disconnected")
         }
-        border.width: 1
-        border.color: "#829095"
-      }
-
-      onClicked: {
-        if (qfieldSettings.designationCanToggle) {
-          qfieldSettings.toggleDesignationCapture();
-          // Use the receiver's actual result, including validation/storage failures.
-          displayToast(qfieldSettings.designationStatus);
-        } else {
-          qfieldSettings.openDesignationSettings();
+        Row {
+          width: parent.width
+          spacing: 6
+          Rectangle {
+            width: 14
+            height: 14
+            radius: 7
+            anchors.verticalCenter: parent.verticalCenter
+            color: qfieldSettings.designationUtilityColors[Math.max(0,qfieldSettings.designationUtilityTypes.indexOf(qfieldSettings.designationUtilityType))]
+          }
+          ComboBox {
+            id: designationUtilitySelector
+            width: parent.width - 20
+            height: 40
+            enabled: qfieldSettings.designationConnected && !qfieldSettings.designationArmed
+            model: qfieldSettings.designationUtilityTypes
+            currentIndex: Math.max(0,qfieldSettings.designationUtilityTypes.indexOf(qfieldSettings.designationUtilityType))
+            displayText: currentIndex === 0 ? qsTr("Select utility type") : currentText
+            onActivated: function(index) {
+              qfieldSettings.designationUtilityType = qfieldSettings.designationUtilityTypes[index];
+            }
+          }
+        }
+        Button {
+          width: parent.width
+          height: 44
+          enabled: !qfieldSettings.designationConnecting &&
+                   (!qfieldSettings.designationCanToggle || qfieldSettings.designationArmed || qfieldSettings.designationUtilityType !== "")
+          text: qfieldSettings.designationArmed ? qsTr("Stop Line") :
+                qfieldSettings.designationCanToggle ? qsTr("Start Line") : qsTr("Designation settings")
+          Accessible.name: text
+          onClicked: {
+            if (qfieldSettings.designationCanToggle) {
+              qfieldSettings.toggleDesignationCapture();
+              displayToast(qfieldSettings.designationStatus);
+            } else {
+              qfieldSettings.openDesignationSettings();
+            }
+          }
+        }
+        Text {
+          width: parent.width
+          visible: !qfieldSettings.designationArmed && qfieldSettings.designationStatus.length > 0
+          color: "#d7d7d7"
+          text: qfieldSettings.designationStatus
+          wrapMode: Text.WordWrap
+          maximumLineCount: 3
+          elide: Text.ElideRight
+          horizontalAlignment: Text.AlignHCenter
         }
       }
     }

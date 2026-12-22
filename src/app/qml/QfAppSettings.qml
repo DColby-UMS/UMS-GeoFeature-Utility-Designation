@@ -20,13 +20,24 @@ Page {
   readonly property bool designationConnected: designationPanel.connected
   readonly property bool designationConnecting: designationPanel.connecting
   readonly property bool designationArmed: designationPanel.armed
-  readonly property bool designationCanToggle: !!designationPanel.receiver && (designationPanel.armed || (designationPanel.connected && designationAltitude.checked && designationCrs.text.trim().length > 0))
+  readonly property bool designationCanToggle: !!designationPanel.receiver && (designationPanel.armed ||
+    (designationPanel.connected && designationAltitude.checked && designationCrs.text.trim().length > 0 &&
+     designationVerticalReference.text.trim().length > 0 && designationAntennaHeight.text.trim().length > 0))
   readonly property string designationStatus: designationPanel.lastStatus
+  readonly property string designationLineId: designationPanel.receiver ? designationPanel.receiver.lineId : ""
+  readonly property int designationLinePointCount: designationPanel.receiver ? designationPanel.receiver.linePointCount : 0
+  property string designationUtilityType: ""
+  readonly property var designationUtilityTypes: ["", "Telephone", "FO", "CATV", "Gas", "Water", "Electric", "Traffic Signal", "Street Light", "Sanitary", "Storm", "Irrigation"]
+  readonly property var designationUtilityColors: ["#a0a0a0", "#fb8c00", "#fb8c00", "#fb8c00", "#e5c600", "#1976d2", "#e53935", "#e53935", "#e53935", "#2e7d32", "#d946ef", "#00897b"]
 
   function toggleDesignationCapture() {
     if (!designationCanToggle)
       return;
-    designationPanel.receiver.configureCapture(designationCrs.text, designationAltitude.checked, !designationPanel.armed);
+    if (designationPanel.armed)
+      designationPanel.receiver.stopLine();
+    else if (designationUtilityType !== "")
+      designationPanel.receiver.startLine(designationCrs.text, designationVerticalReference.text,
+        designationAntennaHeight.text, designationAltitude.checked, designationUtilityType);
   }
 
   function openDesignationSettings() {
@@ -38,6 +49,7 @@ Page {
 
   function resetDesignationMapControl() {
     designationPanel.mapControlRequested = false;
+    designationUtilityType = "";
     designationSubTabs.currentIndex = 0;
   }
 
@@ -2376,7 +2388,7 @@ Page {
                 width: designationCaptureScroll.availableWidth
                 spacing: 10
                 Label {
-                  text: qsTr("Vivax vLoc3-RTK Pro · Test 07")
+                  text: qsTr("Vivax vLoc3-RTK Pro · Test 08")
                   font.bold: true
                   Layout.fillWidth: true
                 }
@@ -2479,12 +2491,12 @@ Page {
                   opacity: 0.4
                 }
                 Label {
-                  text: qsTr("Automatic designation capture")
+                  text: qsTr("3D designation configuration")
                   font.bold: true
                   Layout.fillWidth: true
                 }
                 Label {
-                  text: qsTr("Target: Designation Points · 52 attributes")
+                  text: qsTr("Targets: Designation Points (PointZ, 60 attributes) + Designated Line (LineStringZ)")
                   wrapMode: Text.WordWrap
                   Layout.fillWidth: true
                 }
@@ -2499,6 +2511,28 @@ Page {
                   enabled: !!designationPanel.receiver && !designationPanel.armed
                   inputMethodHints: Qt.ImhNoPredictiveText
                 }
+                Label {
+                  text: qsTr("Verified vertical reference (metres)")
+                  Layout.fillWidth: true
+                }
+                TextField {
+                  id: designationVerticalReference
+                  placeholderText: qsTr("Enter confirmed GPS3 vertical datum / reference")
+                  enabled: !!designationPanel.receiver && !designationPanel.armed
+                  Layout.fillWidth: true
+                }
+                Label {
+                  text: qsTr("GPS3 antenna-to-ground correction (m)")
+                  Layout.fillWidth: true
+                }
+                TextField {
+                  id: designationAntennaHeight
+                  placeholderText: qsTr("Verified offset; 0 only if already ground-reduced")
+                  inputMethodHints: Qt.ImhFormattedNumbersOnly
+                  validator: DoubleValidator { bottom: 0; top: 20; decimals: 4; notation: DoubleValidator.StandardNotation; locale: "C" }
+                  enabled: !!designationPanel.receiver && !designationPanel.armed
+                  Layout.fillWidth: true
+                }
                 RowLayout {
                   Layout.fillWidth: true
                   CheckBox {
@@ -2507,27 +2541,28 @@ Page {
                   }
                   Label {
                     Layout.fillWidth: true
-                    text: qsTr("GPS3 antenna altitude reference confirmed for geometry Z")
+                    text: qsTr("Confirmed GPS3 altitude, offset, ground contact and matching project vertical reference in metres. Z estimates EM field center, not verified pipe top/invert.")
                     wrapMode: Text.WordWrap
                   }
                 }
                 Label {
                   Layout.fillWidth: true
-                  visible: !designationPanel.armed
-                  text: !designationPanel.connected ? qsTr("Connect the receiver to enable capture.") : (designationCrs.text.trim().length === 0 ? qsTr("Enter the verified geographic source CRS.") : (!designationAltitude.checked ? qsTr("Confirm the altitude reference.") : qsTr("Ready to enable capture. The app will check the target layer and CRS.")))
+                  text: !designationPanel.connected ? qsTr("Connect the receiver, then configure the coordinate and altitude references.") :
+                    page.designationCanToggle ? qsTr("Return to the map, select utility type and press Start Line.") : qsTr("Complete and confirm the coordinate and altitude references.")
                   wrapMode: Text.WordWrap
                   color: QfTheme.secondaryTextColor
                 }
                 QfButton {
                   Layout.fillWidth: true
-                  text: designationPanel.armed ? qsTr("Stop automatic capture") : qsTr("Enable automatic capture")
-                  enabled: page.designationCanToggle
+                  text: qsTr("Stop Line")
+                  visible: designationPanel.armed
+                  enabled: designationPanel.armed
                   onClicked: page.toggleDesignationCapture()
                 }
                 Label {
                   Layout.fillWidth: true
                   font.bold: true
-                  text: designationPanel.armed ? qsTr("Capture: enabled") : qsTr("Capture: disabled")
+                  text: designationPanel.armed ? qsTr("Line %1 active · %2 vertices").arg(page.designationLineId).arg(page.designationLinePointCount) : qsTr("No active line")
                   color: designationPanel.armed ? "#68bd38" : QfTheme.secondaryTextColor
                 }
                 Label {
@@ -2541,7 +2576,7 @@ Page {
                   Layout.fillWidth: true
                 }
                 Label {
-                  text: qsTr("Each valid receiver log creates one point while capture is enabled. Fixed RTK is optional; a valid measured GPS fix is required.")
+                  text: qsTr("Each valid log creates a PointZ; two valid points create a LineStringZ. Geometry Z is estimated from verified GPS3 altitude minus antenna offset and EM depth. Zero/invalid depth is retained without geometry and stops the line. Fixed RTK is optional; measured fix required.")
                   wrapMode: Text.WordWrap
                   Layout.fillWidth: true
                   color: QfTheme.secondaryTextColor

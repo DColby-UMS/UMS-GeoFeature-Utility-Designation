@@ -9,6 +9,9 @@
 #include <QJsonDocument>
 #include <QUuid>
 #include <QStringList>
+#include <QSettings>
+#include <QCryptographicHash>
+#include <qgslinestring.h>
 #include <optional>
 #include <qgsfeaturerequest.h>
 #include <qgsfeatureiterator.h>
@@ -55,7 +58,7 @@ bool hasFields(QgsVectorLayer *layer,const QStringList &fields) {
 
 QfVivaxReceiver::QfVivaxReceiver(QObject *parent) : QObject(parent), mSocket(new QBluetoothSocket(QBluetoothServiceInfo::RfcommProtocol, this))
 {
-  connect(QgsProject::instance(), &QgsProject::cleared, this, [this]{ configureCapture({}, false, false); disconnectReceiver(); });
+  connect(QgsProject::instance(), &QgsProject::cleared, this, [this]{ endLine(false); disconnectReceiver(); });
   mConnectionTimer.setSingleShot(true);
   mConnectionTimer.setInterval(20000);
   connect(&mConnectionTimer, &QTimer::timeout, this, [this]{
@@ -68,7 +71,7 @@ QfVivaxReceiver::QfVivaxReceiver(QObject *parent) : QObject(parent), mSocket(new
   connect(mSocket, &QBluetoothSocket::stateChanged, this, [this](QBluetoothSocket::SocketState state){
     if(state==QBluetoothSocket::SocketState::UnconnectedState) {
       mConnectionTimer.stop();
-      if(mEnabled) configureCapture({}, false, false);
+      if(!mSession.isEmpty()) stopLine();
       resetStream();
     }
     emit connectionChanged();
@@ -81,14 +84,14 @@ QfVivaxReceiver::QfVivaxReceiver(QObject *parent) : QObject(parent), mSocket(new
   });
   connect(mSocket, &QBluetoothSocket::disconnected, this, [this]{
     mConnectionTimer.stop();
-    configureCapture({}, false, false);
+    stopLine();
     resetStream();
     if(!mArchiveFailed) emit status(QStringLiteral("Vivax disconnected; automatic capture stopped"));
   });
   connect(mSocket, &QBluetoothSocket::errorOccurred, this, [this](QBluetoothSocket::SocketError error){
     setConnectionError(QStringLiteral("%1 (Bluetooth error %2)").arg(mSocket->errorString()).arg(static_cast<int>(error)));
   });
-  connect(&mTimer, &QTimer::timeout, this, &QfVivaxReceiver::process);
+  connect(&mTimer, &QTimer::timeout, this, [this]{ process(); });
   mTimer.start(250);
 }
 bool QfVivaxReceiver::connected() const { return mSocket->state() == QBluetoothSocket::SocketState::ConnectedState; }
@@ -163,61 +166,100 @@ void QfVivaxReceiver::disconnectReceiver(){
   ++mConnectionAttempt;
   mPermissionPending=false;
   mConnectionTimer.stop();
-  configureCapture({}, false, false);
+  stopLine();
   mSocket->abort();
   resetStream();
   emit connectionChanged();
 }
-void QfVivaxReceiver::configureCapture(const QString &sourceCrs, bool altitudeConfirmed, bool enabled)
+void QfVivaxReceiver::startLine(const QString &sourceCrs,const QString &verticalReference,
+                                const QString &antennaOffset,bool altitudeConfirmed,const QString &utility)
 {
-  if(enabled) {
-    if(!connected()) { emit status(QStringLiteral("Connect the Vivax receiver first")); return; }
-    if(!altitudeConfirmed) { emit status(QStringLiteral("Confirm the GPS altitude reference first")); return; }
-    const QgsCoordinateReferenceSystem source(normalizedCrs(sourceCrs));
-    if(!source.isValid() || !source.isGeographic()) { emit status(QStringLiteral("Enter a valid geographic source CRS")); return; }
-    const auto layers=QgsProject::instance()->mapLayersByName(QStringLiteral("Designation Points"));
-    if(layers.size()!=1) { emit status(QStringLiteral("Open a project with exactly one Designation Points layer")); return; }
-    auto *layer=qobject_cast<QgsVectorLayer *>(layers.first());
-    if(!layer || !layer->isValid() || layer->wkbType()!=Qgis::WkbType::PointZ || layer->isEditable() || !layer->crs().isValid()) {
-      emit status(QStringLiteral("Designation Points must be a valid PointZ layer with a valid CRS and no active edit session")); return;
-    }
-    for(const auto &[type,fields]:vivax::schema) for(const auto &field:fields) {
-      const QString name=QString::fromLatin1(field.name);
-      if(name=="marker_scaled_signal" || name=="marker_depth_mm") continue;
-      if(layer->fields().indexFromName(name)<0) { emit status(QStringLiteral("Missing field: %1").arg(name)); return; }
-    }
-    if(mEnabled) return;
-    if(mArchiveFailed || !mRawRows.isEmpty()) {
-      emit status(QStringLiteral("Previous diagnostic archive write failed; restart only after reviewing unsaved data and project storage")); return;
-    }
-    if(!hasFields(layer,{"marker_type","marker_scaled_signal","marker_depth_mm","capture_session","captured_utc","source_crs","context_json"})) {
-      emit status(QStringLiteral("Use the expanded 52-attribute Designation Points layer")); return;
-    }
-    mRawLayer=nullptr;
-    if(mRawArchiveEnabled) {
-      auto *raw=findLayer(QStringLiteral("Vivax Raw Data"));
-      const QStringList fields{"session_id","sequence_no","received_utc","receiver_address","message_type","category","designator_serial","log_number","parse_status","raw_text","raw_hex"};
-      if(!hasFields(raw,fields)||raw->isSpatial()) {
-        emit status(QStringLiteral("Add the Vivax Raw Data table for optional diagnostics, or turn raw archiving off")); return;
-      }
-      mRawLayer=raw;
-    }
-    mSession=QUuid::createUuid().toString(QUuid::WithoutBraces);
-    mSequence=0; mRawCount=0;
-    mEventArchive.reset();
-    mEventReceived.clear(); mOptional.clear(); mSaved.clear();
-    mLastFlush=QDateTime::currentDateTimeUtc();
-    emit rawArchiveCountChanged(0);
-  } else {
-    if(!mEnabled && mSession.isEmpty()) return;
-    stopArchive();
-    if(mArchiveFailed) { mEnabled=false; emit armedChanged(); return; }
+  if(mEnabled) return;
+  if(!mSession.isEmpty() || mArchiveFailed || !mRawRows.isEmpty()) {
+    emit status(QStringLiteral("Previous line/archive needs review before restarting")); return;
   }
-  mArchiveFramer.discardPartial();
-  mSourceCrs=normalizedCrs(sourceCrs); mAltitudeConfirmed=altitudeConfirmed; mEnabled=enabled;
-  mCorrelator.reset();
-  emit armedChanged();
-  emit status(enabled ? QStringLiteral("Automatic capture enabled; press the log button on the receiver") : QStringLiteral("Automatic capture disabled"));
+  if(!connected()) { emit status(QStringLiteral("Connect the Vivax receiver first")); return; }
+  bool offsetOk=false;
+  const double offset=antennaOffset.trimmed().toDouble(&offsetOk);
+  if(!altitudeConfirmed || verticalReference.trimmed().isEmpty() || !offsetOk ||
+     !std::isfinite(offset)||offset<0||offset>20) {
+    emit status(QStringLiteral("Verify GPS altitude datum, metre units and antenna-to-ground offset in settings")); return;
+  }
+  const QStringList types{"Telephone","FO","CATV","Gas","Water","Electric","Traffic Signal","Street Light","Sanitary","Storm","Irrigation"};
+  if(!types.contains(utility)) { emit status(QStringLiteral("Select a utility type")); return; }
+  const QgsCoordinateReferenceSystem source(normalizedCrs(sourceCrs));
+  if(!source.isValid()||!source.isGeographic()) { emit status(QStringLiteral("Enter a valid geographic source CRS")); return; }
+  auto *points=findLayer(QStringLiteral("Designation Points"));
+  auto *lines=findLayer(QStringLiteral("Designated Line"));
+  const QStringList pointFields{"marker_type","marker_scaled_signal","marker_depth_mm","capture_session","captured_utc","source_crs","context_json",
+      "utility_type","line_id","line_uuid","point_sequence","antenna_height_m","ground_elevation_m","utility_elevation_m","depth_valid"};
+  const QStringList lineFields{"line_id","line_uuid","utility_type","point_count","created_utc","completed_utc"};
+  if(!hasFields(points,pointFields)||!hasFields(lines,lineFields)||
+     points->wkbType()!=Qgis::WkbType::PointZ||lines->wkbType()!=Qgis::WkbType::LineStringZ||
+     !points->crs().isValid()||points->crs()!=lines->crs()) {
+    emit status(QStringLiteral("Use Test 08 Designation Points (PointZ) and Designated Line (LineStringZ), matching CRS, writable and no active edits")); return;
+  }
+  for(const auto &[type,fields]:vivax::schema) for(const auto &field:fields) {
+    if(points->fields().indexFromName(QString::fromLatin1(field.name))<0) {
+      emit status(QStringLiteral("Missing point field: %1").arg(QString::fromLatin1(field.name))); return;
+    }
+  }
+  mRawLayer=nullptr;
+  if(mRawArchiveEnabled) {
+    auto *raw=findLayer(QStringLiteral("Vivax Raw Data"));
+    const QStringList fields{"session_id","sequence_no","received_utc","receiver_address","message_type","category","designator_serial","log_number","parse_status","raw_text","raw_hex"};
+    if(!hasFields(raw,fields)||raw->isSpatial()) {
+      emit status(QStringLiteral("Add Vivax Raw Data for optional diagnostics, or turn diagnostics off")); return;
+    }
+    mRawLayer=raw;
+  }
+  // A simple per-project visible number; UUID is the actual offline-safe join.
+  // Check both layers (including unlined points) and reserve empty starts locally.
+  const auto projectKey=QCryptographicHash::hash((QgsProject::instance()->fileName()+"|"+points->source()+"|"+lines->source()).toUtf8(),QCryptographicHash::Sha256).toHex();
+  QSettings settings;
+  const QString numberKey=QStringLiteral("umsDesignation/lineHighWater/")+QString::fromLatin1(projectKey);
+  const qint64 last=std::max({qint64(0),settings.value(numberKey,0).toLongLong(),
+    points->maximumValue(points->fields().indexFromName("line_id")).toLongLong(),
+    lines->maximumValue(lines->fields().indexFromName("line_id")).toLongLong()});
+  if(last==std::numeric_limits<qint64>::max()) { emit status(QStringLiteral("Line number exhausted")); return; }
+  mLineId=last+1;
+  settings.setValue(numberKey,mLineId); settings.sync();
+  if(settings.status()!=QSettings::NoError) { emit status(QStringLiteral("Could not reserve numeric line ID")); return; }
+  mLineUuid=QUuid::createUuid().toString(QUuid::WithoutBraces);
+  mPointLayer=points; mLineLayer=lines; mUtility=utility;
+  mVerticalReference=verticalReference.trimmed(); mAntennaOffset=offset;
+  mLineStarted=utcNow(); mLinePointCount=0;
+  mSession=QUuid::createUuid().toString(QUuid::WithoutBraces);
+  mSequence=0; mRawCount=0; mLastFlush=QDateTime::currentDateTimeUtc();
+  mEventArchive.reset(); mCorrelator.reset(); mArchiveFramer.discardPartial();
+  mSourceCrs=normalizedCrs(sourceCrs); mAltitudeConfirmed=true; mEnabled=true;
+  emit rawArchiveCountChanged(0); emit lineChanged(); emit armedChanged();
+  emit status(QStringLiteral("Line %1 started; press receiver log button").arg(mLineId));
+}
+
+void QfVivaxReceiver::stopLine()
+{
+  if(mSession.isEmpty()) return;
+  // A Stop press drains already-complete events without waiting for optional
+  // packets; incomplete pairs are not synthesized.
+  if(mEnabled) process(true);
+  if(!mSession.isEmpty()) endLine(true);
+}
+void QfVivaxReceiver::endLine(bool completed)
+{
+  if(mSession.isEmpty()) return;
+  const bool wasEnabled=mEnabled;
+  mEnabled=false;
+  const auto incomplete=mCorrelator.incomplete();
+  const bool archiveOk=!mArchiveFailed && flushArchive();
+  bool lineOk=true;
+  if(completed && archiveOk) lineOk=syncLine(true);
+  stopArchive();
+  mPointLayer=nullptr; mLineLayer=nullptr;
+  if(wasEnabled) emit armedChanged();
+  if(completed && archiveOk && lineOk) emit status(QStringLiteral("Line %1 stopped (%2 valid vertices)%3")
+      .arg(mLineId).arg(mLinePointCount).arg(incomplete?QStringLiteral("; incomplete receiver logs discarded"):QString()));
+  // On error, retain the specific failure status, not a misleading success.
 }
 void QfVivaxReceiver::feed(const QByteArray &bytes)
 {
@@ -231,7 +273,7 @@ void QfVivaxReceiver::feed(const QByteArray &bytes)
     if(mDiagnostics && !vivax::background(kind)) emit streamLine(QString::fromStdString(line));
     if(!mEnabled) continue;
     handleFrame(frame);
-    if(mRawRows.size()>=100 && !flushArchive()) break;
+    if(mRawRows.size()>=100 && !flushArchive()) { endLine(false); break; }
   }
   process();
 }
@@ -279,19 +321,13 @@ void QfVivaxReceiver::handleFrame(const vivax::Frame &frame)
     }
   }
   if(message && key) {
-    if(mSaved.count(*key)) {
-      if(message->type=="TLT3" || message->type=="ML_DEPTH1") {
-        if(flushArchive() && updateOptional(*key,message->attributes)) emit measurementUpdated(QString::number(static_cast<qlonglong>(key->second)));
-      }
-      return;
-    }
     try {
-      mCorrelator.ingest(*message,vivax::Clock::now());
-      if(message->type=="TLT3" || message->type=="ML_DEPTH1")
-        mOptional[*key].insert(message->attributes.begin(),message->attributes.end());
-      if(!mEventReceived.count(*key) && (message->type=="LOC3"||message->type=="GPS3"))
-        mEventReceived[*key]=received;
-    } catch(const std::exception &e) { emit status(QString::fromUtf8(e.what())); }
+      if(!mCorrelator.ingest(*message,vivax::Clock::now(),received.toStdString()))
+        emit status(QStringLiteral("Optional packet not safely associated; retained if diagnostics enabled"));
+    } catch(const std::exception &e) {
+      emit status(QString::fromUtf8(e.what()));
+      endLine(false);
+    }
   }
 }
 bool QfVivaxReceiver::appendArchive(QgsVectorLayer *layer,QList<QVariantMap> &rows,qint64 &count)
@@ -330,72 +366,100 @@ void QfVivaxReceiver::stopArchive()
   if(!mSession.isEmpty() && !mArchiveFailed) flushArchive();
   mRawLayer=nullptr;
   mEventArchive.reset();
-  mSession.clear(); mEventReceived.clear(); mOptional.clear(); mSaved.clear();
+  mSession.clear();
   mCorrelator.reset();
   mArchiveFramer.discardPartial();
 }
-bool QfVivaxReceiver::updateOptional(const vivax::Key &key,const vivax::Attributes &values)
+// Rebuild only the current UUID's line from its durable, valid PointZ rows.
+// This is deliberate: offline feature IDs can change, UUID joins do not.
+bool QfVivaxReceiver::syncLine(bool completed)
 {
-  auto *layer=findLayer(QStringLiteral("Designation Points"));
-  if(!layer || !layer->isValid() || layer->isEditable()) { emit status(QStringLiteral("Late measurement received but point cannot be edited")); return false; }
-  const QString filter=QStringLiteral("\"capture_session\" = %1 AND \"designator_serial\" = %2 AND \"log_number\" = %3")
-    .arg(QgsExpression::quotedString(mSession),QgsExpression::quotedString(QString::fromStdString(key.first)),QString::number(static_cast<qlonglong>(key.second)));
-  QgsFeature f,other;
-  auto iterator=layer->getFeatures(QgsFeatureRequest().setFilterExpression(filter));
-  if(!iterator.nextFeature(f)||iterator.nextFeature(other)) { emit status(QStringLiteral("Late measurement received; target point not unique in current session")); return false; }
-  iterator.close();
-  QgsAttributeMap changes;
-  for(const auto &[name,value]:values) {
-    if(name=="log_number"||name=="designator_serial") continue;
-    const int i=layer->fields().indexFromName(QString::fromStdString(name));
-    if(i<0) continue;
-    const QVariant incoming=attributeValue(value), existing=f.attribute(i);
-    if(QgsVariantUtils::isNull(existing)) changes.insert(i,incoming);
-    else if(existing!=incoming) { emit status(QStringLiteral("Conflicting late measurement; existing point unchanged")); return false; }
+  auto fail=[this](const QString &why){ emit status(QStringLiteral("Line %1 needs GIS review: %2. Saved points retained.").arg(mLineId).arg(why)); return false; };
+  auto *points=mPointLayer.data(); auto *lines=mLineLayer.data();
+  if(!points||!lines||!points->isValid()||!lines->isValid()||points->isEditable()||lines->isEditable()||
+     points->crs()!=lines->crs()||lines->wkbType()!=Qgis::WkbType::LineStringZ)
+    return fail(QStringLiteral("Point or line layer unavailable or changed"));
+  const QString filter=QStringLiteral("\"line_uuid\" = %1").arg(QgsExpression::quotedString(mLineUuid));
+  std::map<qint64,QgsPoint> ordered;
+  auto pit=points->getFeatures(QgsFeatureRequest().setFilterExpression(filter));
+  QgsFeature point;
+  while(pit.nextFeature(point)) {
+    if(point.attribute("depth_valid").toInt()!=1) continue;
+    const auto geom=point.geometry();
+    const auto *p=dynamic_cast<const QgsPoint *>(geom.constGet());
+    const auto seq=point.attribute("point_sequence").toLongLong();
+    if(!p||!std::isfinite(p->x())||!std::isfinite(p->y())||!std::isfinite(p->z())||
+       seq<=0||!ordered.emplace(seq,*p).second) { pit.close();return fail(QStringLiteral("Invalid or repeated PointZ sequence")); }
   }
-  if(changes.isEmpty()) return false;
-  if(!layer->startEditing()) return false;
-  if(!layer->changeAttributeValues(f.id(),changes) || !layer->commitChanges()) {
-    layer->rollBack(); mEnabled=false; emit armedChanged(); emit status(QStringLiteral("Late measurement update failed; capture stopped")); return false;
+  pit.close();
+  if(ordered.size()<2) return true; // a single point is intentionally not a line
+  QgsPointSequence vertices;
+  for(const auto &[seq,p]:ordered) vertices.append(p);
+  QgsGeometry geometry(new QgsLineString(vertices));
+  QgsFeature existing,other;
+  auto lit=lines->getFeatures(QgsFeatureRequest().setFilterExpression(filter));
+  const bool exists=lit.nextFeature(existing);
+  if(exists&&lit.nextFeature(other)) { lit.close();return fail(QStringLiteral("Duplicate system line identifier")); }
+  lit.close();
+  const QVariantMap values{{"line_id",mLineId},{"line_uuid",mLineUuid},{"utility_type",mUtility},
+      {"point_count",static_cast<int>(vertices.size())},{"created_utc",mLineStarted},
+      {"completed_utc",completed?QVariant(utcNow()):QVariant()}};
+  QgsAttributeMap attrs;
+  for(auto i=values.constBegin();i!=values.constEnd();++i) {
+    const int idx=lines->fields().indexFromName(i.key());
+    if(idx<0) return fail(QStringLiteral("Line schema changed"));
+    attrs.insert(idx,i.value());
   }
-  layer->triggerRepaint(); return true;
+  if(!lines->startEditing()) return fail(QStringLiteral("Cannot start line editing"));
+  bool ok=false;
+  if(exists) ok=lines->changeGeometry(existing.id(),geometry)&&lines->changeAttributeValues(existing.id(),attrs);
+  else {
+    auto feature=QgsVectorLayerUtils::createFeature(lines,geometry,attrs);
+    ok=lines->addFeature(feature);
+  }
+  if(!ok||!lines->commitChanges()) {
+    const auto error=lines->commitErrors().join(QStringLiteral("; "));
+    lines->rollBack(); return fail(QStringLiteral("Line commit failed: ")+error);
+  }
+  lines->triggerRepaint(); return true;
 }
-void QfVivaxReceiver::process()
+void QfVivaxReceiver::process(bool finish)
 {
   if(!mEnabled) return;
   const auto now=vivax::Clock::now();
-  if(!mRawRows.isEmpty() && (mRawRows.size()>=100 || mLastFlush.msecsTo(QDateTime::currentDateTimeUtc())>=1000))
-    if(!flushArchive()) return;
-  for(const auto &key:mCorrelator.expire(now)) {
-    mEventReceived.erase(key); mOptional.erase(key);
-    emit status(QStringLiteral("Designation expired: %1").arg(static_cast<qlonglong>(key.second)));
+  if(!mRawRows.isEmpty() && (finish||mRawRows.size()>=100 || mLastFlush.msecsTo(QDateTime::currentDateTimeUtc())>=1000)) {
+    if(!flushArchive()) {endLine(false); return;}
   }
-  for(const auto &record:mCorrelator.ready(now)) {
+  if(mCorrelator.expire(now)>0) {
+    emit status(QStringLiteral("Incomplete receiver event expired; line stopped to avoid bridging missing points"));
+    endLine(false); return;
+  }
+  for(const auto &event:mCorrelator.takeReady(now,finish)) {
     if(!mEnabled) break;
     try {
-      if(!flushArchive()) return;
-      auto complete=record;
-      const auto optional=mOptional.find(record.key);
-      if(optional!=mOptional.end()) complete.attributes.insert(optional->second.begin(),optional->second.end());
-      bool created=false;
-      if(write(complete,created)) {
-        mSaved.insert(record.key); mEventReceived.erase(record.key); mOptional.erase(record.key);
-        mCorrelator.acknowledge(record.key);
-        if(created) emit captured(QString::fromStdString(record.key.first),QString::number(static_cast<qlonglong>(record.key.second)));
+      if(!flushArchive()) { endLine(false); return; }
+      bool created=false,invalidDepth=false;
+      if(!write(event,created,invalidDepth)) { endLine(false); return; }
+      if(created) {
+        if(invalidDepth) {
+          emit status(QStringLiteral("Invalid or zero depth; measurement saved without geometry. Line stopped; start a new line after review."));
+          endLine(false); return;
+        }
+        ++mLinePointCount; emit lineChanged();
+        if(!syncLine(false)) { endLine(false); return; }
+        emit captured(QString::fromStdString(event.record.key.first),QString::number(static_cast<qlonglong>(event.record.key.second)));
       }
-    }
-    catch(const std::exception &e){ emit status(QString::fromUtf8(e.what())); }
+    } catch(const std::exception &e) { emit status(QString::fromUtf8(e.what())); endLine(false); return; }
   }
 }
-bool QfVivaxReceiver::write(const vivax::Record &record, bool &created)
+bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &invalidDepth)
 {
-  created=false;
+  const auto &record=event.record;
+  created=false; invalidDepth=false;
   if(!mEnabled) return false;
   auto fail=[this](const QString &s){ emit status(s); return false; };
   if(!mAltitudeConfirmed) return fail(QStringLiteral("Confirm source altitude reference before capture"));
-  const auto layers=QgsProject::instance()->mapLayersByName(QStringLiteral("Designation Points"));
-  if(layers.size()!=1) return fail(QStringLiteral("Exactly one Designation Points layer required"));
-  auto *layer=qobject_cast<QgsVectorLayer *>(layers.first());
+  auto *layer=mPointLayer.data();
   if(!layer || !layer->isValid() || layer->wkbType()!=Qgis::WkbType::PointZ || layer->isEditable()) return fail(QStringLiteral("Target must be valid PointZ and not already editing"));
   for(const auto &[type,fields]:vivax::schema) {
    for(const auto &field:fields) {
@@ -410,8 +474,10 @@ bool QfVivaxReceiver::write(const vivax::Record &record, bool &created)
 }
   QgsCoordinateReferenceSystem source(mSourceCrs);
   if(!source.isValid() || !source.isGeographic() || !layer->crs().isValid()) return fail(QStringLiteral("Valid geographic source and target CRS required"));
-  // GPS antenna position only; no implicit tilt correction or depth subtraction.
+  // Explicit verified vertical reference/offset; keep raw altitude/depth unchanged.
   const auto p=vivax::position(record.attributes,"gps_");
+  const auto vertical=vivax::estimateElevation(p.alt,mAntennaOffset,std::get<double>(record.attributes.at("depth_m")));
+  invalidDepth=!vertical.utility.has_value();
   QgsCoordinateTransform transform(source,layer->crs(),QgsProject::instance());
   QgsPointXY xy;
   try { xy=transform.transform(QgsPointXY(p.lon,p.lat)); }
@@ -422,7 +488,7 @@ bool QfVivaxReceiver::write(const vivax::Record &record, bool &created)
     if(i<0) continue;
     attrs.insert(i,std::visit([](const auto &v)->QVariant { using T=std::decay_t<decltype(v)>; if constexpr(std::is_same_v<T,std::string>) return QString::fromStdString(v); else if constexpr(std::is_same_v<T,std::int64_t>) return QVariant::fromValue(static_cast<qlonglong>(v)); else return QVariant(v); },value));
   }
-  // Suppress retransmissions across pause/resume and app sessions using the
+  // Suppress retransmissions across lines and app sessions using the
   // receiver log key plus GPS date/time; a reused log number with a new timestamp
   // is still a new event. Do not create a duplicate row or increment the counter.
   const auto gpsDate=QString::fromStdString(std::get<std::string>(record.attributes.at("gps_date")));
@@ -437,21 +503,25 @@ bool QfVivaxReceiver::write(const vivax::Record &record, bool &created)
     return true;
   }
   iterator.close();
-  const auto receipt=mEventReceived.find(record.key);
-  const QString capturedUtc=receipt==mEventReceived.end()?utcNow():receipt->second;
-  // Keep the existing metadata fields for compatibility, without storing
-  // continuous background messages or duplicating telemetry on each point.
-  const QJsonObject context{{"association","receiver_serial_and_log"},{"event_received_utc",capturedUtc}};
-  const QVariantMap extra{{"capture_session",mSession},{"captured_utc",capturedUtc},{"source_crs",mSourceCrs},{"context_json",compactJson(context)}};
+  const QString capturedUtc=QString::fromStdString(event.receivedUtc);
+  const QJsonObject context{{"association","receiver_serial_log_gps_date_time"},{"event_received_utc",capturedUtc},
+      {"vertical_reference",mVerticalReference},{"z_method","gps3_minus_verified_offset_minus_em_depth"},
+      {"depth_reference","estimated_em_field_center"}};
+  const QVariantMap extra{{"capture_session",mSession},{"captured_utc",capturedUtc},{"source_crs",mSourceCrs},{"context_json",compactJson(context)},
+      {"utility_type",mUtility},{"line_id",mLineId},{"line_uuid",mLineUuid},{"point_sequence",mLinePointCount+1},
+      {"antenna_height_m",mAntennaOffset},{"ground_elevation_m",vertical.ground},
+      {"utility_elevation_m",vertical.utility?QVariant(*vertical.utility):QVariant()},{"depth_valid",invalidDepth?0:1}};
   for(auto i=extra.constBegin();i!=extra.constEnd();++i) {
     const int index=layer->fields().indexFromName(i.key());
     if(index<0) return fail(QStringLiteral("Designation Points schema changed during capture"));
     attrs.insert(index,i.value());
   }
-  QgsGeometry geometry(new QgsPoint(xy.x(),xy.y(),p.alt));
+  // Invalid depth: retain the measurements but do not invent a geometry Z.
+  QgsGeometry geometry;
+  if(vertical.utility) geometry=QgsGeometry(new QgsPoint(xy.x(),xy.y(),*vertical.utility));
   auto feature=QgsVectorLayerUtils::createFeature(layer,geometry,attrs);
   if(!layer->startEditing()) return fail(QStringLiteral("Cannot start editing"));
   if(!layer->addFeature(feature)){ layer->rollBack(); return fail(QStringLiteral("Cannot add designation point")); }
-  if(!layer->commitChanges()){ const auto error=layer->commitErrors().join(QStringLiteral("; ")); layer->rollBack(); mEnabled=false; emit armedChanged(); return fail(QStringLiteral("Commit failed; capture disabled to prevent duplicate retry: ")+error); }
+  if(!layer->commitChanges()){ const auto error=layer->commitErrors().join(QStringLiteral("; ")); layer->rollBack(); return fail(QStringLiteral("Commit failed; capture disabled to prevent duplicate retry: ")+error); }
   layer->triggerRepaint(); created=true; return true;
 }
