@@ -31,12 +31,39 @@ inline std::optional<double> measuredDepth(const Attributes &attributes) {
   if(it==attributes.end()) return std::nullopt;
   return std::get<double>(it->second);
 }
+// A frozen QField survey position at receipt of the first primary event packet.
+// The app never uses a later position from the optional-packet settling period.
+struct SurveyFix {
+  double lon=0,lat=0,ground=0;
+  double antennaHeight=0;
+  bool imuCorrected=false;
+  int quality=0,satellites=0;
+  std::int64_t ageMs=0;
+  std::optional<double> hacc,vacc;
+  std::string sourceCrs,projectCrs,deviceId,deviceName,utc,configuration;
+};
+struct SurveySnapshot {
+  std::optional<SurveyFix> fix;
+  std::string unavailableReason;
+};
+inline bool freshSurveyAge(std::int64_t ageMs) { return ageMs>=-1000&&ageMs<=3000; }
+inline bool validSurveyFix(const SurveyFix &fix) {
+  return std::isfinite(fix.lon)&&std::abs(fix.lon)<=180&&
+    std::isfinite(fix.lat)&&std::abs(fix.lat)<=90&&std::isfinite(fix.ground)&&
+    fix.quality>=1&&fix.quality<=5&&freshSurveyAge(fix.ageMs);
+}
+enum class PositionSource { Vivax, QFieldGps, VivaxFallback };
+inline PositionSource selectPositionSource(bool preferExternal,const SurveySnapshot &survey) {
+  if(!preferExternal) return PositionSource::Vivax;
+  return survey.fix&&validSurveyFix(*survey.fix)?PositionSource::QFieldGps:PositionSource::VivaxFallback;
+}
 using EventKey=std::tuple<std::string,std::int64_t,std::string,std::string>;
 struct LineEvent {
   Record record;
   EventKey identity;
   std::string receivedUtc;
   Clock::time_point first,paired;
+  SurveySnapshot survey;
 };
 inline EventKey eventIdentity(const Record &r) {
   return {r.key.first,r.key.second,std::get<std::string>(r.attributes.at("gps_date")),
@@ -50,6 +77,7 @@ class LineEventAssembler {
     std::map<std::string,Attributes> parts;
     Clock::time_point first;
     std::string utc;
+    SurveySnapshot survey;
   };
   std::map<Key,Partial> pending;
   std::deque<LineEvent> complete;
@@ -68,7 +96,7 @@ public:
     return n;
   }
   // Returns false for optional packets that cannot be associated safely.
-  bool ingest(const Message &m,Clock::time_point now,const std::string &utc) {
+  bool ingest(const Message &m,Clock::time_point now,const std::string &utc,SurveySnapshot survey={}) {
     const Key k{std::get<std::string>(m.attributes.at("designator_serial")),
                 std::get<std::int64_t>(m.attributes.at("log_number"))};
     const bool primary=m.type=="LOC3"||m.type=="GPS3";
@@ -124,13 +152,14 @@ public:
       pending.erase(k); throw std::runtime_error("Receiver event timed out before matching packet");
     }
     if(!pending.count(k)&&pending.size()>=1024) throw std::runtime_error("pending event capacity");
-    auto &p=pending.try_emplace(k,Partial{{},now,utc}).first->second;
+    auto &p=pending.try_emplace(k,Partial{{},now,utc,{}}).first->second;
     auto it=p.parts.find(m.type);
     if(it!=p.parts.end()) {
       if(it->second==m.attributes) return true;
       pending.erase(k);
       throw std::runtime_error("Ambiguous repeated packet before matching GPS/LOC; event discarded");
     }
+    if(!p.parts.count("LOC3")&&!p.parts.count("GPS3")) p.survey=std::move(survey);
     p.parts.emplace(m.type,m.attributes);
     if(!p.parts.count("LOC3")||!p.parts.count("GPS3")) return true;
     Record r{k,{},p.parts.count("TLT3")!=0};
@@ -139,12 +168,13 @@ public:
     const auto receipt=p.utc;
     const auto first=p.first;
     const auto loc=p.parts.at("LOC3");
+    auto eventSurvey=std::move(p.survey);
     pending.erase(k);
     if(!seen.emplace(id,loc).second) return true;
     pairedKeys.insert(k);
     if(complete.size()>=1024) throw std::runtime_error("completed event capacity");
     const auto pos=std::upper_bound(complete.begin(),complete.end(),first,[](auto time,const LineEvent &e){return time<e.first;});
-    complete.insert(pos,{std::move(r),id,receipt,first,now});
+    complete.insert(pos,{std::move(r),id,receipt,first,now,std::move(eventSurvey)});
     return true;
   }
   std::vector<LineEvent> takeReady(Clock::time_point now,bool finish=false) {

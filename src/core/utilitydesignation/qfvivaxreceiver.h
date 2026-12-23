@@ -22,14 +22,17 @@ public:
   Q_INVOKABLE void connectReceiver(const QString &address);
   Q_INVOKABLE void disconnectReceiver();
   Q_INVOKABLE void startLine(const QString &sourceCrs, const QString &verticalReference,
-                              const QString &antennaOffset, bool altitudeConfirmed, const QString &utility);
+                              const QString &antennaOffset, bool altitudeConfirmed, const QString &utility,
+                              bool preferQFieldGps, bool externalConfirmed, QObject *positioning, const QString &deviceName);
   Q_INVOKABLE void stopLine();
   Q_PROPERTY(QString lineId READ lineId NOTIFY lineChanged)
   Q_PROPERTY(int linePointCount READ linePointCount NOTIFY lineChanged)
   Q_PROPERTY(int lineUnknownDepthCount READ lineUnknownDepthCount NOTIFY lineChanged)
+  Q_PROPERTY(int lineFallbackCount READ lineFallbackCount NOTIFY lineChanged)
   QString lineId() const { return mLineId>0?QString::number(mLineId):QString(); }
   int linePointCount() const { return mLinePointCount; }
   int lineUnknownDepthCount() const { return mLineUnknownDepthCount; }
+  int lineFallbackCount() const { return mLineFallbackCount; }
   Q_INVOKABLE void setRawArchiveEnabled(bool enabled) { if(!mEnabled) mRawArchiveEnabled=enabled; }
   Q_INVOKABLE void setDiagnostics(bool enabled) { mDiagnostics = enabled; }
   Q_PROPERTY(bool connected READ connected NOTIFY connectionChanged)
@@ -50,6 +53,7 @@ signals:
   void dataReceivedChanged();
   void armedChanged();
   void lineChanged();
+  void positionFallback(const QString &reason);
   void streamLine(const QString &line);
   void status(const QString &message);
   void rawArchiveCountChanged(qint64 rawCount);
@@ -78,10 +82,14 @@ private:
   QPointer<QgsVectorLayer> mPointLayer, mLineLayer;
   QString mLineUuid, mUtility, mVerticalReference, mLineStarted;
   qint64 mLineId=0;
-  int mLinePointCount=0, mLineUnknownDepthCount=0;
+  int mLinePointCount=0, mLineUnknownDepthCount=0, mLineFallbackCount=0;
   double mAntennaOffset=0.0;
 
-  bool write(const vivax::LineEvent &event, bool &created, bool &invalidDepth, bool &unknownDepth);
+  bool mPreferQFieldGps=false;
+  QPointer<QObject> mQFieldPositioning;
+  QString mExternalDeviceId,mExternalDeviceName,mExternalConfiguration;
+  vivax::SurveySnapshot snapshotSurveyPosition() const;
+  bool write(const vivax::LineEvent &event, bool &created, bool &invalidDepth, bool &unknownDepth, QString &fallbackReason);
   QBluetoothSocket *mSocket;
   QTimer mTimer;
   QTimer mConnectionTimer;

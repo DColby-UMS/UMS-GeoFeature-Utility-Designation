@@ -2652,6 +2652,22 @@ ApplicationWindow {
           wrapMode: Text.WordWrap
           text: qsTr("%1 unknown depth (ground Z)").arg(qfieldSettings.designationLineUnknownDepthCount)
         }
+        Switch {
+          width: parent.width
+          text: qsTr("Use QField GPS")
+          checked: qfieldSettings.designationUseQFieldGps
+          enabled: qfieldSettings.designationConnected && !qfieldSettings.designationArmed
+          onToggled: qfieldSettings.designationUseQFieldGps = checked
+        }
+        Text {
+          width: parent.width
+          visible: qfieldSettings.designationArmed && qfieldSettings.designationUseQFieldGps && qfieldSettings.designationLineFallbackCount > 0
+          horizontalAlignment: Text.AlignHCenter
+          color: "#ffce73"
+          font: QfTheme.defaultFont
+          wrapMode: Text.WordWrap
+          text: qsTr("%1 Vivax GPS fallback").arg(qfieldSettings.designationLineFallbackCount)
+        }
         Row {
           width: parent.width
           spacing: 6

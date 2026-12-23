@@ -20,13 +20,19 @@ Page {
   readonly property bool designationConnected: designationPanel.connected
   readonly property bool designationConnecting: designationPanel.connecting
   readonly property bool designationArmed: designationPanel.armed
+  readonly property bool designationExternalSelected: positionSource.deviceId !== "" &&
+    !positionSource.deviceId.toLowerCase().startsWith("file:") &&
+    (designationAddress.text.trim() === "" || positionSource.deviceId.toLowerCase().indexOf(designationAddress.text.trim().toLowerCase()) === -1)
   readonly property bool designationCanToggle: !!designationPanel.receiver && (designationPanel.armed ||
     (designationPanel.connected && designationAltitude.checked && designationCrs.text.trim().length > 0 &&
-     designationVerticalReference.text.trim().length > 0 && designationAntennaHeight.text.trim().length > 0))
+     designationVerticalReference.text.trim().length > 0 && designationAntennaHeight.text.trim().length > 0 &&
+     (!designationUseQFieldGps || !designationExternalSelected || designationExternalConfirmed.checked)))
   readonly property string designationStatus: designationPanel.lastStatus
   readonly property string designationLineId: designationPanel.receiver ? designationPanel.receiver.lineId : ""
   readonly property int designationLinePointCount: designationPanel.receiver ? designationPanel.receiver.linePointCount : 0
   readonly property int designationLineUnknownDepthCount: designationPanel.receiver ? designationPanel.receiver.lineUnknownDepthCount : 0
+  readonly property int designationLineFallbackCount: designationPanel.receiver ? designationPanel.receiver.lineFallbackCount : 0
+  property bool designationUseQFieldGps: false
   property string designationUtilityType: ""
   readonly property var designationUtilityTypes: ["", "Telephone", "FO", "CATV", "Gas", "Water", "Electric", "Traffic Signal", "Street Light", "Sanitary", "Storm", "Irrigation"]
   readonly property var designationUtilityColors: ["#a0a0a0", "#fb8c00", "#fb8c00", "#fb8c00", "#e5c600", "#1976d2", "#e53935", "#e53935", "#e53935", "#2e7d32", "#d946ef", "#00897b"]
@@ -38,7 +44,8 @@ Page {
       designationPanel.receiver.stopLine();
     else if (designationUtilityType !== "")
       designationPanel.receiver.startLine(designationCrs.text, designationVerticalReference.text,
-        designationAntennaHeight.text, designationAltitude.checked, designationUtilityType);
+        designationAntennaHeight.text, designationAltitude.checked, designationUtilityType,
+        designationUseQFieldGps, designationExternalConfirmed.checked, positionSource, positioningSettings.positioningDeviceName);
   }
 
   function openDesignationSettings() {
@@ -51,6 +58,8 @@ Page {
   function resetDesignationMapControl() {
     designationPanel.mapControlRequested = false;
     designationUtilityType = "";
+    designationUseQFieldGps = false;
+    designationExternalConfirmed.checked = false;
     designationSubTabs.currentIndex = 0;
   }
 
@@ -2335,6 +2344,20 @@ Page {
           }
         }
         Connections {
+          target: positionSource
+          function onDeviceIdChanged() { designationExternalConfirmed.checked = false; }
+          function onAntennaHeightChanged() { designationExternalConfirmed.checked = false; }
+          function onElevationCorrectionModeChanged() { designationExternalConfirmed.checked = false; }
+        }
+        Connections {
+          target: positionSource.coordinateTransformer
+          function onSourceCrsChanged() { designationExternalConfirmed.checked = false; }
+          function onDestinationCrsChanged() { designationExternalConfirmed.checked = false; }
+          function onSkipAltitudeTransformationChanged() { designationExternalConfirmed.checked = false; }
+          function onVerticalGridChanged() { designationExternalConfirmed.checked = false; }
+          function onDeltaZChanged() { designationExternalConfirmed.checked = false; }
+        }
+        Connections {
           target: designationPanel.receiver
           function onStatus(message) { designationPanel.lastStatus = message; }
           function onStreamLine(line) { designationPanel.streamLines = designationPanel.streamLines.concat([line]).slice(-20); }
@@ -2343,6 +2366,9 @@ Page {
           }
           function onMeasurementUpdated(logNumber) {
             designationPanel.lastStatus = qsTr("Additional measurement saved for log %1").arg(logNumber);
+          }
+          function onPositionFallback(reason) {
+            displayToast(qsTr("Vivax GPS fallback: %1").arg(reason));
           }
           function onCaptured(serial, logNumber) {
             designationPanel.capturedCount++;
@@ -2389,7 +2415,7 @@ Page {
                 width: designationCaptureScroll.availableWidth
                 spacing: 10
                 Label {
-                  text: qsTr("Vivax vLoc3-RTK Pro · Test 08")
+                  text: qsTr("Vivax vLoc3-RTK Pro · Beta v1.0")
                   font.bold: true
                   Layout.fillWidth: true
                 }
@@ -2497,12 +2523,41 @@ Page {
                   Layout.fillWidth: true
                 }
                 Label {
-                  text: qsTr("Targets: Designation Points (PointZ, 60 attributes) + Designation Lines (LineStringZ)")
+                  text: qsTr("Targets: Designation Points (PointZ) + Designation Lines (LineStringZ)")
                   wrapMode: Text.WordWrap
                   Layout.fillWidth: true
                 }
+                Switch {
+                  text: qsTr("Use QField GPS")
+                  checked: page.designationUseQFieldGps
+                  enabled: !!designationPanel.receiver && !designationPanel.armed
+                  Layout.fillWidth: true
+                  onToggled: page.designationUseQFieldGps = checked
+                }
                 Label {
-                  text: qsTr("Verified GPS source CRS")
+                  visible: page.designationUseQFieldGps
+                  Layout.fillWidth: true
+                  wrapMode: Text.WordWrap
+                  text: page.designationExternalSelected ?
+                    qsTr("Preferred: %1 (external GNSS in QField Positioning). Vivax logs still trigger capture and supply measurements. If external GPS is unavailable, stale or invalid, use valid Vivax GPS instead and flag the point. Source selection is locked for each line.").arg(positioningSettings.positioningDeviceName) :
+                    qsTr("No separate external GNSS selected. Designation will use Vivax GPS, not tablet GPS.")
+                  color: QfTheme.secondaryTextColor
+                }
+                RowLayout {
+                  visible: page.designationUseQFieldGps && page.designationExternalSelected
+                  Layout.fillWidth: true
+                  CheckBox {
+                    id: designationExternalConfirmed
+                    enabled: !!designationPanel.receiver && !designationPanel.armed
+                  }
+                  Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    text: qsTr("Confirmed external GNSS is over the locate point, QField antenna/IMU and vertical corrections yield ground elevation in metres, and its vertical reference matches Vivax fallback and the project.")
+                  }
+                }
+                Label {
+                  text: qsTr("Verified Vivax GPS3 source CRS")
                   Layout.fillWidth: true
                 }
                 TextField {
@@ -2513,7 +2568,7 @@ Page {
                   inputMethodHints: Qt.ImhNoPredictiveText
                 }
                 Label {
-                  text: qsTr("Verified vertical reference (metres)")
+                  text: qsTr("Verified vertical reference (metres; both sources when using QField GPS)")
                   Layout.fillWidth: true
                 }
                 TextField {
@@ -2542,7 +2597,7 @@ Page {
                   }
                   Label {
                     Layout.fillWidth: true
-                    text: qsTr("Confirmed GPS3 altitude, offset, ground contact and matching project vertical reference in metres. Z estimates EM field center, not verified pipe top/invert.")
+                    text: qsTr("Confirmed Vivax GPS3 altitude, offset, ground contact and matching project vertical reference in metres (also required for fallback). Z estimates EM field center, not verified pipe top/invert.")
                     wrapMode: Text.WordWrap
                   }
                 }
@@ -2563,7 +2618,7 @@ Page {
                 Label {
                   Layout.fillWidth: true
                   font.bold: true
-                  text: designationPanel.armed ? qsTr("Line %1 active · %2 vertices · %3 unknown depth").arg(page.designationLineId).arg(page.designationLinePointCount).arg(page.designationLineUnknownDepthCount) : qsTr("No active line")
+                  text: designationPanel.armed ? qsTr("Line %1 active · %2 vertices · %3 unknown depth · %4 Vivax fallback").arg(page.designationLineId).arg(page.designationLinePointCount).arg(page.designationLineUnknownDepthCount).arg(page.designationLineFallbackCount) : qsTr("No active line")
                   color: designationPanel.armed ? "#68bd38" : QfTheme.secondaryTextColor
                 }
                 Label {
