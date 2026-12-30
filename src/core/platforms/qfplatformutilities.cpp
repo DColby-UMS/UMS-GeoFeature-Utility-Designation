@@ -33,7 +33,10 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QDirIterator>
+#include <QFile>
 #include <QFileDialog>
+#include <QSaveFile>
+#include <QCryptographicHash>
 #include <QFileInfo>
 #include <QMargins>
 #include <QMessageBox>
@@ -189,13 +192,68 @@ QStringList QfPlatformUtilities::appDataDirs() const
   return QStringList() << QStandardPaths::standardLocations( QStandardPaths::DocumentsLocation ).first() + QStringLiteral( "/QField Documents/QField/" );
 }
 
+namespace
+{
+  // Copy the packaged resource once to a writable standard QField proj/
+  // directory, so both Positioning and Designation use the same grid.
+  // Preserve previously installed files; Designation verifies the SHA-256
+  // before using the bundled filename. Never deploy a partial copy.
+  void installBundledDesignationGeoid( const QStringList &dataDirs )
+  {
+    const QString name = QStringLiteral( "us_noaa_g2018u0.tif" );
+    for ( const QString &dir : dataDirs )
+    {
+      if ( QFileInfo::exists( QDir( dir ).filePath( QStringLiteral( "proj/" ) + name ) ) )
+        return;
+    }
+    QFile input( QStringLiteral( ":/branding/us_noaa_g2018u0.tif" ) );
+    if ( !input.open( QIODevice::ReadOnly ) )
+      return;
+    const QByteArray expected = QByteArray::fromHex( "fa9a407ac7ee3f5a3694008e4bcd09ce9cc250452f0c3b11700a4960340abce2" );
+    for ( const QString &dir : dataDirs )
+    {
+      if ( dir.isEmpty() )
+        continue;
+      const QString folder = QDir( dir ).filePath( QStringLiteral( "proj" ) );
+      if ( !QDir().mkpath( folder ) || !input.seek( 0 ) )
+        continue;
+      const QString path = QDir( folder ).filePath( name );
+      if ( QFileInfo::exists( path ) )
+        return;
+      QSaveFile output( path );
+      output.setDirectWriteFallback( false );
+      if ( !output.open( QIODevice::WriteOnly ) )
+        continue;
+      QCryptographicHash hash( QCryptographicHash::Sha256 );
+      bool ok = true;
+      while ( !input.atEnd() )
+      {
+        const QByteArray block = input.read( 1024 * 1024 );
+        if ( block.isEmpty() || output.write( block ) != block.size() )
+        {
+          ok = false;
+          break;
+        }
+        hash.addData( block );
+      }
+      if ( ok && hash.result() == expected && !QFileInfo::exists( path ) && output.commit() )
+        return;
+      output.cancelWriting();
+    }
+    qWarning() << "Could not install bundled GEOID18 grid into a QField proj directory";
+  }
+}
+
 QStringList QfPlatformUtilities::availableGrids() const
 {
   QStringList dataDirs = appDataDirs();
+  installBundledDesignationGeoid( dataDirs );
   QStringList grids;
   for ( const QString &dataDir : dataDirs )
   {
-    QDir gridsDir( dataDir + "proj/" );
+    if ( dataDir.isEmpty() )
+      continue;
+    QDir gridsDir( QDir( dataDir ).filePath( QStringLiteral( "proj" ) ) );
     if ( gridsDir.exists() )
     {
       grids << gridsDir.entryList( QStringList() << QStringLiteral( "*.tif" ) << QStringLiteral( "*.gtx" ) << QStringLiteral( "*.gsb" ) << QStringLiteral( "*.byn" ) );

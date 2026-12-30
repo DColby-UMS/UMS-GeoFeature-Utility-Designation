@@ -1,5 +1,17 @@
 #include "qfvivaxreceiver.h"
 #include "positioning/qfpositioning.h"
+#include "qfplatformutilities.h"
+#include "vivax_geoid.hpp"
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <gdal.h>
+#include <ogr_srs_api.h>
+#include <cpl_conv.h>
+#include <memory>
+#include <iterator>
+#include <QMap>
+#include <qgsdistancearea.h>
 #include <QBluetoothAddress>
 #include <QBluetoothLocalDevice>
 #include <QCoreApplication>
@@ -55,6 +67,95 @@ bool hasFields(QgsVectorLayer *layer,const QStringList &fields) {
   for(const auto &name:fields) if(layer->fields().indexFromName(name)<0) return false;
   return true;
 }
+// Only accept an explicitly verified metre-valued h-H GeoTIFF located in
+// QField's installed proj folders. A missing file, mismatch, edge or NoData
+// must never silently produce an uncorrected elevation.
+const QString bundledGeoidName=QStringLiteral("us_noaa_g2018u0.tif");
+const QByteArray bundledGeoidSha256=QByteArray::fromHex("fa9a407ac7ee3f5a3694008e4bcd09ce9cc250452f0c3b11700a4960340abce2");
+bool isVerifiedBundledGeoid(const QString &path) {
+  QFile file(path);
+  if(!file.open(QIODevice::ReadOnly)) return false;
+  QCryptographicHash hash(QCryptographicHash::Sha256);
+  return hash.addData(&file)&&hash.result()==bundledGeoidSha256;
+}
+QString resolveGeoid(const QString &name) {
+  if(name.isEmpty()||QFileInfo(name).fileName()!=name||
+     (!name.endsWith(".tif",Qt::CaseInsensitive)&&!name.endsWith(".tiff",Qt::CaseInsensitive))) return {};
+  QString found;
+  for(const auto &dir:QfPlatformUtilities::instance()->appDataDirs()) {
+    const QFileInfo candidate(QDir(dir).filePath("proj/"+name));
+    if(candidate.isFile()) {
+      const auto path=candidate.canonicalFilePath();
+      if(path.isEmpty()) return {};
+      if(name==bundledGeoidName) {
+        // Existing copies are never overwritten. Only the exact supplied
+        // NOAA grid may claim this bundled filename. Identical copies in
+        // multiple QField data roots are harmless.
+        if(!isVerifiedBundledGeoid(path)) return {};
+        if(found.isEmpty()) found=path;
+      } else {
+        if(!found.isEmpty()&&found!=path) return {}; // ambiguous duplicates
+        found=path;
+      }
+    }
+  }
+  return found;
+}
+struct GdalCloser { void operator()(void *dataset) const { if(dataset) GDALClose(dataset); } };
+class GeoidRaster {
+  std::unique_ptr<void,GdalCloser> dataset;
+  GDALRasterBandH band=nullptr;
+  double inverse[6]{};
+public:
+  GeoidRaster(const QString &path,const QgsCoordinateReferenceSystem &source) {
+    GDALAllRegister();
+    dataset.reset(GDALOpen(path.toUtf8().constData(),GA_ReadOnly));
+    if(!dataset||GDALGetRasterCount(dataset.get())<1) throw std::runtime_error("Geoid TIFF cannot be opened");
+    if(QString::fromUtf8(GDALGetDriverShortName(GDALGetDatasetDriver(dataset.get())))!="GTiff")
+      throw std::runtime_error("Selected geoid is not a GeoTIFF");
+    auto spatial=GDALGetSpatialRef(dataset.get());
+    if(!spatial||!OSRIsGeographic(spatial)) throw std::runtime_error("Geoid must declare a geographic CRS");
+    if(std::abs(OSRGetAngularUnits(spatial,nullptr)-std::acos(-1.0)/180.0)>1e-12)
+      throw std::runtime_error("Geoid geographic grid must use degrees");
+    char *wkt=nullptr;
+    const char *const options[]={"FORMAT=WKT2","MULTILINE=NO",nullptr};
+    if(OSRExportToWktEx(spatial,&wkt,options)!=OGRERR_NONE||!wkt) throw std::runtime_error("Geoid CRS could not be read");
+    auto crs=QgsCoordinateReferenceSystem::fromWkt(QString::fromUtf8(wkt)); CPLFree(wkt);
+    const bool nad83Pair=source.authid()=="EPSG:6318"&&crs.authid()=="EPSG:6319";
+    if(!crs.isValid()||(source!=crs&&!nad83Pair))
+      throw std::runtime_error("Geoid CRS differs from verified receiver geographic CRS; no assumed datum transformation");
+    double forward[6];
+    if(GDALGetGeoTransform(dataset.get(),forward)!=CE_None||!GDALInvGeoTransform(forward,inverse))
+      throw std::runtime_error("Geoid grid georeferencing invalid");
+    band=GDALGetRasterBand(dataset.get(),1);
+    const auto unit=QString::fromUtf8(GDALGetRasterUnitType(band)).trimmed().toLower();
+    if(!unit.isEmpty()&&unit!="m"&&unit!="meter"&&unit!="meters"&&unit!="metre"&&unit!="metres")
+      throw std::runtime_error("Geoid band is not in metres");
+  }
+  double sample(double lon,double lat) const {
+    const auto pixel=vivax::rasterSampleCenter(inverse,GDALGetRasterXSize(dataset.get()),GDALGetRasterYSize(dataset.get()),lon,lat);
+    if(!pixel) throw std::runtime_error("Position outside geoid coverage");
+    const double x=pixel->x,y=pixel->y;
+    const int i=static_cast<int>(std::floor(x)),j=static_cast<int>(std::floor(y));
+    double values[4];
+    if(GDALRasterIO(band,GF_Read,i,j,2,2,values,2,2,GDT_Float64,0,0)!=CE_None)
+      throw std::runtime_error("Geoid sample read failed");
+    int hasNoData=0,hasScale=0,hasOffset=0;
+    const double noData=GDALGetRasterNoDataValue(band,&hasNoData);
+    const double scale=GDALGetRasterScale(band,&hasScale),offset=GDALGetRasterOffset(band,&hasOffset);
+    if((GDALGetMaskFlags(band)&GMF_ALL_VALID)==0) {
+      unsigned char mask[4];
+      if(GDALRasterIO(GDALGetMaskBand(band),GF_Read,i,j,2,2,mask,2,2,GDT_Byte,0,0)!=CE_None||
+         std::any_of(std::begin(mask),std::end(mask),[](unsigned char v){return v==0;}))
+        throw std::runtime_error("Geoid sample contains masked data");
+    }
+    for(double &v:values) {
+      if(!std::isfinite(v)||(hasNoData&&v==noData)) throw std::runtime_error("Geoid sample contains NoData");
+      v=v*(hasScale?scale:1.0)+(hasOffset?offset:0.0);
+    }
+    return vivax::bilinearUndulation(x-i,y-j,values[0],values[1],values[2],values[3]);
+  }
+};
 // Compare settings throughout a line so a different receiver, datum/grid or
 // pole height cannot silently be substituted mid-survey.
 QString externalConfiguration(const QfPositioning *positioning) {
@@ -182,9 +283,26 @@ void QfVivaxReceiver::disconnectReceiver(){
   resetStream();
   emit connectionChanged();
 }
+QStringList QfVivaxReceiver::surveyControlNames() const
+{
+  QStringList names;
+  auto *control=findLayer(QStringLiteral("Survey Control"));
+  if(!control||!control->isValid()||control->fields().indexFromName("Point Name")<0||
+     control->fields().indexFromName("Elevation")<0) return names;
+  QMap<QString,int> counts;
+  auto features=control->getFeatures();
+  QgsFeature f;
+  while(features.nextFeature(f)) {
+    const auto n=f.attribute("Point Name");
+    if(!QgsVariantUtils::isNull(n)&&!n.toString().trimmed().isEmpty()) ++counts[n.toString()];
+  }
+  for(auto i=counts.constBegin();i!=counts.constEnd();++i) if(i.value()==1) names.append(i.key());
+  return names;
+}
 void QfVivaxReceiver::startLine(const QString &sourceCrs,const QString &verticalReference,
-                                const QString &antennaOffset,bool altitudeConfirmed,const QString &utility,
-                                bool preferQFieldGps,bool externalConfirmed,QObject *positioning,const QString &deviceName)
+                                const QString &antennaOffset,const QString &tiltOffset,const QString &grid,bool gridConfirmed,bool altitudeConfirmed,const QString &utility,
+                                bool preferQFieldGps,bool externalConfirmed,QObject *positioning,const QString &deviceName,
+                                const QString &controlName,const QString &footUnit)
 {
   if(mEnabled) return;
   if(!mSession.isEmpty() || mArchiveFailed || !mRawRows.isEmpty()) {
@@ -197,6 +315,11 @@ void QfVivaxReceiver::startLine(const QString &sourceCrs,const QString &vertical
      !std::isfinite(offset)||offset<0||offset>20) {
     emit status(QStringLiteral("Verify GPS altitude datum, metre units and antenna-to-ground offset in settings")); return;
   }
+  bool tiltOk=false;
+  const double tilt=tiltOffset.trimmed().toDouble(&tiltOk);
+  if(!tiltOffset.trimmed().isEmpty()&&(!tiltOk||!std::isfinite(tilt)||tilt<0||tilt>20)) {
+    emit status(QStringLiteral("Enter a verified TLT3 antenna-to-ground offset (0–20 m) or leave blank")); return;
+  }
   const auto *external=qobject_cast<QfPositioning *>(positioning);
   const auto externalId=external?external->deviceId():QString();
   const bool separateExternal=!externalId.isEmpty()&&!externalId.startsWith("file:",Qt::CaseInsensitive)&&
@@ -205,11 +328,59 @@ void QfVivaxReceiver::startLine(const QString &sourceCrs,const QString &vertical
     emit status(QStringLiteral("Confirm QField external GPS ground elevation and matching vertical reference before capture")); return;
   }
   const QStringList types{"Telephone","FO","CATV","Gas","Water","Electric","Traffic Signal","Street Light","Sanitary","Storm","Irrigation"};
-  if(!types.contains(utility)) { emit status(QStringLiteral("Select a utility type")); return; }
+  const bool checkIn=!controlName.isEmpty();
+  if(!checkIn&&!types.contains(utility)) { emit status(QStringLiteral("Select a utility type")); return; }
   const QgsCoordinateReferenceSystem source(normalizedCrs(sourceCrs));
   if(!source.isValid()||!source.isGeographic()) { emit status(QStringLiteral("Enter a valid geographic source CRS")); return; }
-  auto *points=findLayer(QStringLiteral("Designation Points"));
-  auto *lines=findLayer(QStringLiteral("Designation Lines"));
+  QString gridPath;
+  if(!grid.isEmpty()) {
+    if(grid==bundledGeoidName &&
+       (source.authid()!=QStringLiteral("EPSG:6318")&&source.authid()!=QStringLiteral("EPSG:6319"))) {
+      emit status(QStringLiteral("GEOID18 requires verified NAD83(2011) geographic input (EPSG:6318 or 6319); do not relabel WGS84")); return;
+    }
+    if(grid==bundledGeoidName&&verticalReference.trimmed().compare(QStringLiteral("NAVD88"),Qt::CaseInsensitive)!=0) {
+      emit status(QStringLiteral("The bundled CONUS GEOID18 grid produces NAVD88; verify and enter NAVD88 as output")); return;
+    }
+    if(!gridConfirmed) { emit status(QStringLiteral("Confirm ellipsoid height, geoid h-H sign, units, frame and output vertical datum")); return; }
+    gridPath=resolveGeoid(grid);
+    if(gridPath.isEmpty()) { emit status(QStringLiteral("Selected geoid TIFF missing, ambiguous or checksum mismatch. Refresh installed files and check QField proj folders")); return; }
+    try { GeoidRaster verified(gridPath,source); }
+    catch(const std::exception &e) { emit status(QString::fromUtf8(e.what())); return; }
+  }
+  auto *points=findLayer(checkIn?QStringLiteral("Survey Check-ins"):QStringLiteral("Designation Points"));
+  auto *lines=checkIn?nullptr:findLayer(QStringLiteral("Designation Lines"));
+  if(checkIn) {
+    // The selected control's geometry supplies XY; Elevation supplies the
+    // known NAVD88 height. Do not subtract utility depth from a control shot.
+    if(verticalReference.trimmed().compare("NAVD88",Qt::CaseInsensitive)!=0||
+       (footUnit!="US survey foot"&&footUnit!="International foot")) {
+      emit status(QStringLiteral("Check-in requires verified NAVD88 output and explicit control elevation foot unit")); return;
+    }
+    auto *control=findLayer(QStringLiteral("Survey Control"));
+    const QStringList checkFields{"control_name","control_elev_ft","observed_elev_ft","delta_elev_ft","horizontal_offset_ft",
+      "foot_unit","observed_ground_m","captured_utc","position_source","position_packet","position_fix","source_crs","vertical_reference",
+      "vertical_grid","geoid_undulation_m","designator_serial","log_number","event_date","event_time","context_json"};
+    if(!hasFields(points,checkFields)||points->wkbType()!=Qgis::WkbType::PointZ||!points->crs().isValid()||
+       !control||!control->isValid()||!control->crs().isValid()||
+       control->fields().indexFromName("Point Name")<0||control->fields().indexFromName("Elevation")<0) {
+      emit status(QStringLiteral("Add Survey Check-ins (PointZ) and Survey Control with Point Name and Elevation fields")); return;
+    }
+    QgsFeature f,other;
+    auto iter=control->getFeatures(QgsFeatureRequest().setFilterExpression(
+      QStringLiteral("\"Point Name\" = %1").arg(QgsExpression::quotedString(controlName))));
+    if(!iter.nextFeature(f)||iter.nextFeature(other)) {
+      emit status(QStringLiteral("Control Point Name missing or not unique")); return;
+    }
+    bool numeric=false;
+    const double elevation=f.attribute("Elevation").toString().trimmed().toDouble(&numeric);
+    const auto geom=f.geometry();
+    const auto *p=dynamic_cast<const QgsPoint *>(geom.constGet());
+    if(!p||!numeric||!std::isfinite(elevation)||!std::isfinite(p->x())||!std::isfinite(p->y())) {
+      emit status(QStringLiteral("Control needs valid point geometry and numeric NAVD88 Elevation in selected feet")); return;
+    }
+    mControlName=controlName; mControlElevationFt=elevation; mControlUsFeet=footUnit=="US survey foot";
+    mControlPoint=QgsPointXY(p->x(),p->y()); mControlCrs=control->crs();
+  } else {
   const QStringList pointFields{"marker_type","marker_scaled_signal","marker_depth_mm","capture_session","captured_utc","source_crs","context_json",
       "utility_type","line_id","line_uuid","point_sequence","antenna_height_m","ground_elevation_m","utility_elevation_m","depth_valid"};
   const QStringList lineFields{"line_id","line_uuid","utility_type","point_count","created_utc","completed_utc"};
@@ -223,6 +394,7 @@ void QfVivaxReceiver::startLine(const QString &sourceCrs,const QString &vertical
       emit status(QStringLiteral("Missing point field: %1").arg(QString::fromLatin1(field.name))); return;
     }
   }
+  }
   mRawLayer=nullptr;
   if(mRawArchiveEnabled) {
     auto *raw=findLayer(QStringLiteral("Vivax Raw Data"));
@@ -234,6 +406,7 @@ void QfVivaxReceiver::startLine(const QString &sourceCrs,const QString &vertical
   }
   // A simple per-project visible number; UUID is the actual offline-safe join.
   // Check both layers (including unlined points) and reserve empty starts locally.
+  if(!checkIn) {
   const auto projectKey=QCryptographicHash::hash((QgsProject::instance()->fileName()+"|"+points->source()+"|"+lines->source()).toUtf8(),QCryptographicHash::Sha256).toHex();
   QSettings settings;
   const QString numberKey=QStringLiteral("umsDesignation/lineHighWater/")+QString::fromLatin1(projectKey);
@@ -245,9 +418,11 @@ void QfVivaxReceiver::startLine(const QString &sourceCrs,const QString &vertical
   settings.setValue(numberKey,mLineId); settings.sync();
   if(settings.status()!=QSettings::NoError) { emit status(QStringLiteral("Could not reserve numeric line ID")); return; }
   mLineUuid=QUuid::createUuid().toString(QUuid::WithoutBraces);
+  } else { mLineId=0; mLineUuid.clear(); }
+  mCheckIn=checkIn;
   mPointLayer=points; mLineLayer=lines; mUtility=utility;
-  mVerticalReference=verticalReference.trimmed(); mAntennaOffset=offset;
-  mLineStarted=utcNow(); mLinePointCount=0; mLineUnknownDepthCount=0; mLineFallbackCount=0;
+  mVerticalReference=verticalReference.trimmed(); mGeoidGrid=grid; mGeoidPath=gridPath; mAntennaOffset=offset; mTiltOffset=tiltOk?std::optional<double>(tilt):std::nullopt;
+  mLineStarted=utcNow(); mLinePointCount=0; mLineUnknownDepthCount=0; mLineFallbackCount=0; mLineSkippedCount=0;
   mPreferQFieldGps=preferQFieldGps;
   mQFieldPositioning=positioning;
   mExternalDeviceId=externalId;
@@ -258,7 +433,8 @@ void QfVivaxReceiver::startLine(const QString &sourceCrs,const QString &vertical
   mEventArchive.reset(); mCorrelator.reset(); mArchiveFramer.discardPartial();
   mSourceCrs=normalizedCrs(sourceCrs); mAltitudeConfirmed=true; mEnabled=true;
   emit rawArchiveCountChanged(0); emit lineChanged(); emit armedChanged();
-  if(mPreferQFieldGps) {
+  if(mCheckIn) emit status(QStringLiteral("Check-in armed for %1; place receiver/survey rover on the control and press Vivax log").arg(mControlName));
+  else if(mPreferQFieldGps) {
     const auto check=snapshotSurveyPosition();
     emit status(check.fix?QStringLiteral("Line %1 started: QField GPS preferred; press Vivax log button").arg(mLineId):
       QStringLiteral("Line %1 started: Vivax fallback until QField GPS is ready (%2)").arg(mLineId).arg(QString::fromStdString(check.unavailableReason)));
@@ -270,6 +446,10 @@ void QfVivaxReceiver::stopLine()
   if(mSession.isEmpty()) return;
   // A Stop press drains already-complete events without waiting for optional
   // packets; incomplete pairs are not synthesized.
+  if(mEnabled&&mCheckIn) {
+    emit status(QStringLiteral("Check-in canceled; no observation saved"));
+    endLine(true); return;
+  }
   if(mEnabled) process(true);
   if(!mSession.isEmpty()) endLine(true);
 }
@@ -277,16 +457,17 @@ void QfVivaxReceiver::endLine(bool completed)
 {
   if(mSession.isEmpty()) return;
   const bool wasEnabled=mEnabled;
-  mEnabled=false;
+  const bool wasCheckIn=mCheckIn;
+  mEnabled=false; mCheckIn=false;
   const auto incomplete=mCorrelator.incomplete();
   const bool archiveOk=!mArchiveFailed && flushArchive();
   bool lineOk=true;
-  if(completed && archiveOk) lineOk=syncLine(true);
+  if(completed && archiveOk && !wasCheckIn) lineOk=syncLine(true);
   stopArchive();
   mPointLayer=nullptr; mLineLayer=nullptr; mQFieldPositioning=nullptr;
   if(wasEnabled) emit armedChanged();
-  if(completed && archiveOk && lineOk) emit status(QStringLiteral("Line %1 stopped (%2 vertices; %3 unknown depth; %4 Vivax fallback)%5")
-      .arg(mLineId).arg(mLinePointCount).arg(mLineUnknownDepthCount).arg(mLineFallbackCount).arg(incomplete?QStringLiteral("; incomplete receiver logs discarded"):QString()));
+  if(completed && archiveOk && lineOk && !wasCheckIn) emit status(QStringLiteral("Line %1 stopped (%2 vertices; %3 unknown depth; %4 Vivax fallback; %5 skipped)%6")
+      .arg(mLineId).arg(mLinePointCount).arg(mLineUnknownDepthCount).arg(mLineFallbackCount).arg(mLineSkippedCount).arg(incomplete?QStringLiteral("; incomplete receiver logs discarded"):QString()));
   // On error, retain the specific failure status, not a misleading success.
 }
 void QfVivaxReceiver::feed(const QByteArray &bytes)
@@ -411,13 +592,12 @@ void QfVivaxReceiver::handleFrame(const vivax::Frame &frame)
   }
   if(message && key) {
     try {
-      const auto survey=mPreferQFieldGps&&(message->type=="LOC3"||message->type=="GPS3")?
+      const auto survey=mPreferQFieldGps&&(message->type=="LOC3"||vivax::positionPacket(message->type))?
         snapshotSurveyPosition():vivax::SurveySnapshot{};
       if(!mCorrelator.ingest(*message,vivax::Clock::now(),received.toStdString(),survey))
         emit status(QStringLiteral("Optional packet not safely associated; retained if diagnostics enabled"));
     } catch(const std::exception &e) {
-      emit status(QString::fromUtf8(e.what()));
-      endLine(false);
+      skipEvent(QString::fromUtf8(e.what()));
     }
   }
 }
@@ -525,6 +705,8 @@ bool QfVivaxReceiver::syncLine(bool completed)
   // Optional quality summary; existing GeoPackages without this field still work.
   const int unknownIndex=lines->fields().indexFromName("unknown_depth_count");
   if(unknownIndex>=0) attrs.insert(unknownIndex,unknownDepthCount);
+  const int skippedIndex=lines->fields().indexFromName("skipped_count");
+  if(skippedIndex>=0) attrs.insert(skippedIndex,mLineSkippedCount);
   if(!lines->startEditing()) return fail(QStringLiteral("Cannot start line editing"));
   bool ok=false;
   if(exists) ok=lines->changeGeometry(existing.id(),geometry)&&lines->changeAttributeValues(existing.id(),attrs);
@@ -538,6 +720,16 @@ bool QfVivaxReceiver::syncLine(bool completed)
   }
   lines->triggerRepaint(); return true;
 }
+void QfVivaxReceiver::skipEvent(const QString &reason,int count)
+{
+  mLineSkippedCount+=count;
+  emit lineChanged();
+  const auto warning=mCheckIn?QStringLiteral("Check-in still armed; retry. %1").arg(reason):
+    QStringLiteral("Line %1 remains active; %2 skipped log(s)/packet groups. Review gaps. %3")
+    .arg(mLineId).arg(mLineSkippedCount).arg(reason);
+  emit status(warning);
+  emit captureWarning(warning);
+}
 void QfVivaxReceiver::process(bool finish)
 {
   if(!mEnabled) return;
@@ -545,21 +737,24 @@ void QfVivaxReceiver::process(bool finish)
   if(!mRawRows.isEmpty() && (finish||mRawRows.size()>=100 || mLastFlush.msecsTo(QDateTime::currentDateTimeUtc())>=1000)) {
     if(!flushArchive()) {endLine(false); return;}
   }
-  if(mCorrelator.expire(now)>0) {
-    emit status(QStringLiteral("Incomplete receiver event expired; line stopped to avoid bridging missing points"));
-    endLine(false); return;
-  }
+  const auto expired=mCorrelator.expire(now);
+  const auto discarded=finish?mCorrelator.discardIncomplete():0;
+  if(expired+discarded>0)
+    skipEvent(QStringLiteral("Incomplete LOC3/position packet group"),static_cast<int>(expired+discarded));
   for(const auto &event:mCorrelator.takeReady(now,finish)) {
     if(!mEnabled) break;
     try {
       if(!flushArchive()) { endLine(false); return; }
       bool created=false,invalidDepth=false,unknownDepth=false;
-      QString fallbackReason;
-      if(!write(event,created,invalidDepth,unknownDepth,fallbackReason)) { endLine(false); return; }
+      QString fallbackReason,skipReason;
+      if(!write(event,created,invalidDepth,unknownDepth,fallbackReason,skipReason)) { endLine(false); return; }
+      if(!skipReason.isEmpty()) { skipEvent(skipReason); continue; }
       if(created) {
+        if(mCheckIn) { endLine(true); return; }
         if(invalidDepth) {
-          emit status(QStringLiteral("Invalid depth; measurement saved without geometry. Line stopped; start a new line after review."));
-          endLine(false); return;
+          skipEvent(QStringLiteral("Invalid depth; measurement saved without geometry"));
+          if(!syncLine(false)) { endLine(false); return; }
+          continue;
         }
         ++mLinePointCount;
         if(unknownDepth) ++mLineUnknownDepthCount;
@@ -576,16 +771,17 @@ void QfVivaxReceiver::process(bool finish)
     } catch(const std::exception &e) { emit status(QString::fromUtf8(e.what())); endLine(false); return; }
   }
 }
-bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &invalidDepth, bool &unknownDepth, QString &fallbackReason)
+bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &invalidDepth, bool &unknownDepth, QString &fallbackReason, QString &skipReason)
 {
   const auto &record=event.record;
-  created=false; invalidDepth=false; unknownDepth=false; fallbackReason.clear();
+  created=false; invalidDepth=false; unknownDepth=false; fallbackReason.clear(); skipReason.clear();
   if(!mEnabled) return false;
   auto fail=[this](const QString &s){ emit status(s); return false; };
+  auto skip=[&skipReason](const QString &s){ skipReason=s; return true; };
   if(!mAltitudeConfirmed) return fail(QStringLiteral("Confirm source altitude reference before capture"));
   auto *layer=mPointLayer.data();
   if(!layer || !layer->isValid() || layer->wkbType()!=Qgis::WkbType::PointZ || layer->isEditable()) return fail(QStringLiteral("Target must be valid PointZ and not already editing"));
-  for(const auto &[type,fields]:vivax::schema) {
+  if(!mCheckIn) for(const auto &[type,fields]:vivax::schema) {
    for(const auto &field:fields) {
       const QString name=QString::fromLatin1(field.name);
 
@@ -606,7 +802,10 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
   QVariant positionTime, horizontalAccuracy, verticalAccuracy;
   QVariant usedAntennaHeight=mAntennaOffset;
   int quality=0;
+  QString packetType;
+  double offset=mAntennaOffset;
   if(external) {
+    packetType=QStringLiteral("QField GPS");
     const auto &fix=*event.survey.fix;
     p={fix.lon,fix.lat,fix.ground}; actualCrs=QString::fromStdString(fix.sourceCrs);
     quality=fix.quality;
@@ -615,25 +814,100 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
     if(fix.vacc) verticalAccuracy=*fix.vacc;
     usedAntennaHeight=fix.imuCorrected?QVariant():QVariant(fix.antennaHeight);
   } else {
-    try { p=vivax::position(record.attributes,"gps_"); }
-    catch(const std::exception &e) {
-      return fail(fallback?QStringLiteral("QField GPS unavailable (%1); Vivax fallback invalid: %2").arg(fallbackReason,QString::fromUtf8(e.what())):QString::fromUtf8(e.what()));
+    try {
+      const auto selectedPosition=vivax::receiverPosition(record.attributes);
+      p=selectedPosition.position; quality=selectedPosition.quality;
+      const bool tilt=selectedPosition.prefix=="tilt_";
+      packetType=tilt?QStringLiteral("TLT3"):QStringLiteral("GPS3");
+      if(tilt&&!mTiltOffset) return skip(QStringLiteral("TLT3 received; verify and enter its antenna-to-ground correction in settings before using TLT3 coordinates"));
+      offset=tilt?*mTiltOffset:mAntennaOffset;
+      usedAntennaHeight=offset;
+
+    } catch(const std::exception &e) {
+      return skip(fallback?QStringLiteral("QField GPS unavailable (%1); Vivax fallback invalid: %2").arg(fallbackReason,QString::fromUtf8(e.what())):QString::fromUtf8(e.what()));
     }
-    quality=static_cast<int>(std::get<std::int64_t>(record.attributes.at("gps_fix")));
   }
   QgsCoordinateReferenceSystem source(actualCrs);
   if(!source.isValid() || !source.isGeographic() || !layer->crs().isValid()) return fail(QStringLiteral("Valid geographic source and target CRS required"));
   const auto depth=vivax::measuredDepth(record.attributes);
   // External ground elevation is already corrected by QField. Preserve every
   // raw Vivax field and never apply the Vivax antenna offset to external Z.
-  const auto vertical=vivax::estimateElevation(p.alt,external?0.0:mAntennaOffset,depth);
+  const double rawAltitude=p.alt;
+  std::optional<double> geoidUndulation;
+  if(!external&&!mGeoidPath.isEmpty()) {
+    try {
+      GeoidRaster raster(mGeoidPath,source);
+      geoidUndulation=raster.sample(p.lon,p.lat);
+      p.alt=vivax::orthometricHeight(p.alt,*geoidUndulation);
+    } catch(const std::exception &e) { return skip(QStringLiteral("Geoid correction not applied: %1").arg(QString::fromUtf8(e.what()))); }
+  }
+  const auto vertical=vivax::estimateElevation(p.alt,external?0.0:offset,depth);
   unknownDepth=vertical.unknownDepth;
   invalidDepth=!vertical.geometryElevation().has_value();
   QgsCoordinateTransform transform(source,layer->crs(),QgsProject::instance());
   QgsPointXY xy;
   try { xy=transform.transform(QgsPointXY(p.lon,p.lat)); }
-  catch(const QgsCsException &){ return fail(QStringLiteral("Coordinate transform failed")); }
-  if(!std::isfinite(xy.x())||!std::isfinite(xy.y())) return fail(QStringLiteral("Non-finite transformed position"));
+  catch(const QgsCsException &){ return skip(QStringLiteral("Coordinate transform failed for this log")); }
+  if(!std::isfinite(xy.x())||!std::isfinite(xy.y())) return skip(QStringLiteral("Non-finite transformed position"));
+  if(mCheckIn) {
+    // Check-in is intentionally a ground observation, never a buried vertex.
+    double horizontal;
+    try {
+      QgsCoordinateTransform controlTransform(source,mControlCrs,QgsProject::instance());
+      const QgsPointXY observed=controlTransform.transform(QgsPointXY(p.lon,p.lat));
+      QgsDistanceArea distance;
+      distance.setSourceCrs(mControlCrs,QgsProject::instance()->transformContext());
+      if(!distance.setEllipsoid("WGS84")) return skip(QStringLiteral("Cannot configure ellipsoidal horizontal distance"));
+      horizontal=vivax::metresToFeet(distance.measureLine(mControlPoint,observed),mControlUsFeet);
+    } catch(const QgsCsException &) { return skip(QStringLiteral("Control coordinate transform failed")); }
+    if(!std::isfinite(horizontal)||horizontal<0) return skip(QStringLiteral("Invalid horizontal control distance"));
+    const double observedFt=vivax::metresToFeet(vertical.ground,mControlUsFeet);
+    const double delta=observedFt-mControlElevationFt;
+    QJsonObject raw;
+    for(const auto &[name,value]:record.attributes)
+      raw.insert(QString::fromStdString(name),QJsonValue::fromVariant(attributeValue(value)));
+    QJsonObject context{{"receiver",raw},{"raw_height_m",rawAltitude},{"output_vertical_reference",mVerticalReference},
+       {"ground_m",vertical.ground},{"control_crs",mControlCrs.authid()},
+       {"control_x",mControlPoint.x()},{"control_y",mControlPoint.y()},
+       {"position_lon",p.lon},{"position_lat",p.lat},{"fallback_reason",fallbackReason},
+       {"vertical_method",external?"qfield_already_corrected":geoidUndulation?"ellipsoid_minus_geoid_undulation":"receiver_as_reported"}};
+    if(external) {
+      const auto &fix=*event.survey.fix;
+      context.insert("external_device",QString::fromStdString(fix.deviceName));
+      context.insert("external_configuration",QJsonDocument::fromJson(QByteArray::fromStdString(fix.configuration)).object());
+    }
+    const auto date=QString::fromStdString(std::get<2>(event.identity)),time=QString::fromStdString(std::get<3>(event.identity));
+    const auto serial=QString::fromStdString(record.key.first);
+    const auto log=static_cast<qlonglong>(record.key.second);
+    const QString filter=QStringLiteral("\"designator_serial\" = %1 AND \"log_number\" = %2 AND \"event_date\" = %3 AND \"event_time\" = %4")
+      .arg(QgsExpression::quotedString(serial),QString::number(log),QgsExpression::quotedString(date),QgsExpression::quotedString(time));
+    QgsFeature prior; auto it=layer->getFeatures(QgsFeatureRequest().setFilterExpression(filter).setLimit(1));
+    if(it.nextFeature(prior)) return skip(QStringLiteral("Control log already saved; press log again"));
+    it.close();
+    const QVariantMap values{{"control_name",mControlName},{"control_elev_ft",mControlElevationFt},{"observed_elev_ft",observedFt},
+      {"delta_elev_ft",delta},{"horizontal_offset_ft",horizontal},{"foot_unit",mControlUsFeet?"US survey foot":"International foot"},
+      {"observed_ground_m",vertical.ground},{"captured_utc",QString::fromStdString(event.receivedUtc)},{"position_source",positionSource},
+      {"position_packet",packetType},{"position_fix",quality},{"source_crs",actualCrs},{"vertical_reference",mVerticalReference},
+      {"vertical_grid",external?QVariant():QVariant(mGeoidGrid)},{"geoid_undulation_m",geoidUndulation?QVariant(*geoidUndulation):QVariant()},
+      {"designator_serial",serial},{"log_number",log},{"event_date",date},{"event_time",time},{"context_json",compactJson(context)}};
+    QgsAttributeMap attrs;
+    for(auto i=values.constBegin();i!=values.constEnd();++i) {
+      const int index=layer->fields().indexFromName(i.key());
+      if(index<0) return fail(QStringLiteral("Survey Check-ins schema changed"));
+      attrs.insert(index,i.value());
+    }
+    auto f=QgsVectorLayerUtils::createFeature(layer,QgsGeometry(new QgsPoint(xy.x(),xy.y(),vertical.ground)),attrs);
+    if(!layer->startEditing()) return fail(QStringLiteral("Cannot start check-in editing"));
+    if(!layer->addFeature(f)||!layer->commitChanges()) {
+      const auto error=layer->commitErrors().join("; "); layer->rollBack();
+      return fail(QStringLiteral("Check-in save failed: ")+error);
+    }
+    layer->triggerRepaint(); created=true;
+    const QString result=QStringLiteral("Check-in %1 saved: horizontal %2 ft; vertical Δ %3 ft (observed − control), %4")
+       .arg(mControlName).arg(horizontal,0,'f',3).arg(delta,0,'f',3).arg(positionSource);
+    emit status(result); emit checkInSaved(result);
+    return true;
+  }
   QgsAttributeMap attrs;
   for(const auto &[name,value]:record.attributes){
     const int i=layer->fields().indexFromName(QString::fromStdString(name));
@@ -643,9 +917,9 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
   // Suppress retransmissions across lines and app sessions using the
   // receiver log key plus GPS date/time; a reused log number with a new timestamp
   // is still a new event. Do not create a duplicate row or increment the counter.
-  const auto gpsDate=QString::fromStdString(std::get<std::string>(record.attributes.at("gps_date")));
-  const auto gpsTime=QString::fromStdString(std::get<std::string>(record.attributes.at("gps_time")));
-  const QString filter=QStringLiteral("\"designator_serial\" = %1 AND \"log_number\" = %2 AND \"gps_date\" = %3 AND \"gps_time\" = %4")
+  const auto gpsDate=QString::fromStdString(std::get<2>(event.identity));
+  const auto gpsTime=QString::fromStdString(std::get<3>(event.identity));
+  const QString filter=QStringLiteral("\"designator_serial\" = %1 AND \"log_number\" = %2 AND ((\"gps_date\" = %3 AND \"gps_time\" = %4) OR (\"tilt_date\" = %3 AND \"tilt_time\" = %4))")
     .arg(QgsExpression::quotedString(QString::fromStdString(record.key.first)),QString::number(static_cast<qlonglong>(record.key.second)),QgsExpression::quotedString(gpsDate),QgsExpression::quotedString(gpsTime));
   QgsFeature existing;
   auto iterator=layer->getFeatures(QgsFeatureRequest().setFilterExpression(filter).setLimit(1));
@@ -656,13 +930,16 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
   }
   iterator.close();
   const QString capturedUtc=QString::fromStdString(event.receivedUtc);
-  QJsonObject context{{"association","receiver_serial_log_gps_date_time"},{"event_received_utc",capturedUtc},
+  QJsonObject context{{"association","receiver_serial_log_position_date_time"},{"event_received_utc",capturedUtc},
       {"vertical_reference",mVerticalReference},{"position_source",positionSource},
+      {"vertical_input_m",rawAltitude},{"vertical_grid",external?QString():mGeoidGrid},
+      {"geoid_undulation_m",geoidUndulation?QJsonValue(*geoidUndulation):QJsonValue(QJsonValue::Null)},
+      {"vertical_method",external?"qfield_already_corrected":geoidUndulation?"ellipsoid_minus_geoid_undulation":"receiver_as_reported"},
       {"preferred_position_source",mPreferQFieldGps?"QField GPS":"Vivax"},
-      {"position_fix",quality},{"position_lon",p.lon},{"position_lat",p.lat},{"position_crs",actualCrs},
-      {"vivax_gps_source_crs",mSourceCrs},{"vivax_antenna_offset_m",mAntennaOffset},
+      {"position_packet",packetType},{"vivax_packets",record.attributes.count("gps_date")?(record.attributes.count("tilt_date")?"GPS3+TLT3":"GPS3"):"TLT3"},{"skipped_before",mLineSkippedCount},{"position_fix",quality},{"position_lon",p.lon},{"position_lat",p.lat},{"position_crs",actualCrs},
+      {"vivax_gps_source_crs",mSourceCrs},{"vivax_antenna_offset_m",mAntennaOffset},{"vivax_tlt3_offset_m",mTiltOffset?QJsonValue(*mTiltOffset):QJsonValue(QJsonValue::Null)},
       {"z_method",unknownDepth?"ground_elevation_placeholder_unknown_depth":invalidDepth?"no_geometry_invalid_depth":
-        external?"qfield_survey_ground_z_minus_em_depth":"gps3_minus_verified_offset_minus_em_depth"},
+        external?QStringLiteral("qfield_survey_ground_z_minus_em_depth"):packetType.toLower()+QStringLiteral("_minus_verified_offset_minus_em_depth")},
       {"depth_reference",unknownDepth?"unknown":invalidDepth?"invalid":"estimated_em_field_center"}};
   if(fallback) context.insert("position_fallback_reason",fallbackReason);
   if(external) {
@@ -675,7 +952,7 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
        {"imu_corrected",fix.imuCorrected},{"configuration",QJsonDocument::fromJson(QByteArray::fromStdString(fix.configuration)).object()}});
   }
   const QVariantMap extra{{"capture_session",mSession},{"captured_utc",capturedUtc},{"source_crs",actualCrs},{"context_json",compactJson(context)},
-      {"utility_type",mUtility},{"line_id",mLineId},{"line_uuid",mLineUuid},{"point_sequence",mLinePointCount+1},
+      {"utility_type",mUtility},{"line_id",mLineId},{"line_uuid",mLineUuid},{"point_sequence",invalidDepth?QVariant():QVariant(mLinePointCount+1)},
       {"antenna_height_m",usedAntennaHeight},{"ground_elevation_m",vertical.ground},
       {"utility_elevation_m",vertical.utility?QVariant(*vertical.utility):QVariant()},{"depth_valid",vertical.utility?1:0}};
   for(auto i=extra.constBegin();i!=extra.constEnd();++i) {
@@ -684,7 +961,9 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
     attrs.insert(index,i.value());
   }
   // New, optional GIS columns; the required context_json always stores provenance.
-  const QVariantMap provenance{{"position_source",positionSource},{"position_fix",quality},
+  const QVariantMap provenance{{"vertical_reference",mVerticalReference},{"vertical_grid",external?QVariant():QVariant(mGeoidGrid)},
+      {"geoid_undulation_m",geoidUndulation?QVariant(*geoidUndulation):QVariant()},
+      {"position_packet",packetType},{"position_source",positionSource},{"position_fix",quality},
       {"position_utc",positionTime},{"position_hacc_m",horizontalAccuracy},{"position_vacc_m",verticalAccuracy},
       {"position_fallback_reason",fallback?QVariant(fallbackReason):QVariant()}};
   for(auto i=provenance.constBegin();i!=provenance.constEnd();++i) {
@@ -696,6 +975,12 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
   QgsGeometry geometry;
   if(const auto z=vertical.geometryElevation()) geometry=QgsGeometry(new QgsPoint(xy.x(),xy.y(),*z));
   auto feature=QgsVectorLayerUtils::createFeature(layer,geometry,attrs);
+  for(const auto &type:{std::string("GPS3"),std::string("TLT3")}) {
+    for(const auto &field:vivax::schema.at(type)) {
+      const int idx=layer->fields().indexFromName(QString::fromLatin1(field.name));
+      if(idx>=0&&!record.attributes.count(field.name)) feature.setAttribute(idx,QVariant());
+    }
+  }
   if(!depth) feature.setAttribute(layer->fields().indexFromName("depth_m"),QVariant());
   if(!vertical.utility) feature.setAttribute(layer->fields().indexFromName("utility_elevation_m"),QVariant());
   if(QgsVariantUtils::isNull(usedAntennaHeight)) feature.setAttribute(layer->fields().indexFromName("antenna_height_m"),QVariant());

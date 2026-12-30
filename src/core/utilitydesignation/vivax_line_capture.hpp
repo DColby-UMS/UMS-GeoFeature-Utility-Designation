@@ -65,13 +65,29 @@ struct LineEvent {
   Clock::time_point first,paired;
   SurveySnapshot survey;
 };
-inline EventKey eventIdentity(const Record &r) {
-  return {r.key.first,r.key.second,std::get<std::string>(r.attributes.at("gps_date")),
-          std::get<std::string>(r.attributes.at("gps_time"))};
+inline bool positionPacket(const std::string &type) { return type=="GPS3"||type=="TLT3"; }
+inline std::string positionPrefix(const std::string &type) { return type=="TLT3"?"tilt_":"gps_"; }
+inline EventKey positionIdentity(const Key &key,const Attributes &a,const std::string &prefix) {
+  return {key.first,key.second,std::get<std::string>(a.at(prefix+"date")),
+          std::get<std::string>(a.at(prefix+"time"))};
 }
-// LOC3 has no timestamp. Pair consecutive, non-conflicting LOC3/GPS3 parts
-// by receiver/log number within a short window, then deduplicate by GPS date/time.
-// Previously delivered log numbers must NOT suppress subsequent surveys.
+inline EventKey eventIdentity(const Record &r) {
+  return positionIdentity(r.key,r.attributes,r.attributes.count("gps_date")?"gps_":"tilt_");
+}
+struct ReceiverPosition { Position position; std::string prefix; int quality; };
+inline ReceiverPosition receiverPosition(const Attributes &a) {
+  // Never synthesize GPS3 fields from TLT3. Prefer valid native GPS3 for
+  // backwards compatibility; TLT3 is a full position packet in its own right.
+  for(const std::string prefix:{"gps_","tilt_"}) {
+    if(!a.count(prefix+"fix")) continue;
+    try {
+      return {position(a,prefix),prefix,static_cast<int>(std::get<std::int64_t>(a.at(prefix+"fix")))};
+    } catch(const std::exception &) {}
+  }
+  throw std::invalid_argument("No valid measured GPS3 or TLT3 position (fix 1-5)");
+}
+// LOC3 has no timestamp. Pair it with GPS3 OR TLT3 by receiver/log number
+// within a short window, then deduplicate by the native position date/time.
 class LineEventAssembler {
   struct Partial {
     std::map<std::string,Attributes> parts;
@@ -88,6 +104,7 @@ class LineEventAssembler {
 public:
   void reset() { pending.clear(); complete.clear(); seen.clear(); pairedKeys.clear(); }
   std::size_t incomplete() const { return pending.size(); }
+  std::size_t discardIncomplete() { const auto n=pending.size(); pending.clear(); return n; }
   std::size_t expire(Clock::time_point now) {
     std::size_t n=0;
     for(auto it=pending.begin();it!=pending.end();) {
@@ -99,9 +116,9 @@ public:
   bool ingest(const Message &m,Clock::time_point now,const std::string &utc,SurveySnapshot survey={}) {
     const Key k{std::get<std::string>(m.attributes.at("designator_serial")),
                 std::get<std::int64_t>(m.attributes.at("log_number"))};
-    const bool primary=m.type=="LOC3"||m.type=="GPS3";
+    const bool primary=m.type=="LOC3"||positionPacket(m.type);
     if(!primary) {
-      if(m.type!="TLT3"&&m.type!="ML_DEPTH1") return false;
+      if(m.type!="ML_DEPTH1") return false;
       // Optional data has no common event timestamp in all firmware modes.
       // Do not attach a late packet when the same key has been reused or when
       // new primary parts for that key are arriving.
@@ -131,21 +148,40 @@ public:
         if(it!=candidate->record.attributes.end()&&it->second!=value) return false;
       }
       candidate->record.attributes.insert(m.attributes.begin(),m.attributes.end());
-      if(m.type=="TLT3") candidate->record.hasTilt=true;
       return true;
     }
     // Ignore already-known GPS timestamps before they can pair with a new LOC.
     // A matching retransmitted LOC may be discarded with its old GPS, while
     // a different pending LOC remains waiting for its own new timestamp.
-    if(m.type=="GPS3") {
-      const EventKey id{k.first,k.second,std::get<std::string>(m.attributes.at("gps_date")),
-                        std::get<std::string>(m.attributes.at("gps_time"))};
+    if(positionPacket(m.type)) {
+      const auto prefix=positionPrefix(m.type);
+      const auto id=positionIdentity(k,m.attributes,prefix);
       const auto old=seen.find(id);
       if(old!=seen.end()) {
+        // A second position protocol for precisely the same log and timestamp
+        // enriches the waiting event but never creates another vertex.
+        for(auto &e:complete) if(e.identity==id&&now-e.paired<=settle) {
+          for(const auto &[name,value]:m.attributes) {
+            const auto it=e.record.attributes.find(name);
+            if(it!=e.record.attributes.end()&&it->second!=value) return false;
+          }
+          e.record.attributes.insert(m.attributes.begin(),m.attributes.end());
+          if(m.type=="TLT3") e.record.hasTilt=true;
+          break;
+        }
         const auto p=pending.find(k);
-        if(p!=pending.end()&&p->second.parts.count("LOC3")&&p->second.parts.at("LOC3")==old->second)
+        if(p!=pending.end()&&p->second.parts.count("LOC3")&&p->second.parts.at("LOC3")==old->second
+           &&!p->second.parts.count("GPS3")&&!p->second.parts.count("TLT3"))
           pending.erase(p);
         return true;
+      }
+      if(pending.count(k)) {
+        auto &parts=pending.at(k).parts;
+        for(const std::string other:{"GPS3","TLT3"}) if(other!=m.type&&parts.count(other)&&
+          positionIdentity(k,parts.at(other),positionPrefix(other))!=id) {
+          pending.erase(k);
+          throw std::runtime_error("Conflicting GPS3/TLT3 timestamps; ambiguous event discarded");
+        }
       }
     }
     if(pending.count(k)&&now-pending.at(k).first>pairWindow) {
@@ -157,11 +193,11 @@ public:
     if(it!=p.parts.end()) {
       if(it->second==m.attributes) return true;
       pending.erase(k);
-      throw std::runtime_error("Ambiguous repeated packet before matching GPS/LOC; event discarded");
+      throw std::runtime_error("Ambiguous repeated packet before matching position/LOC; event discarded");
     }
-    if(!p.parts.count("LOC3")&&!p.parts.count("GPS3")) p.survey=std::move(survey);
+    if(!p.parts.count("LOC3")&&!p.parts.count("GPS3")&&!p.parts.count("TLT3")) p.survey=std::move(survey);
     p.parts.emplace(m.type,m.attributes);
-    if(!p.parts.count("LOC3")||!p.parts.count("GPS3")) return true;
+    if(!p.parts.count("LOC3")||(!p.parts.count("GPS3")&&!p.parts.count("TLT3"))) return true;
     Record r{k,{},p.parts.count("TLT3")!=0};
     for(const auto &[type,a]:p.parts) r.attributes.insert(a.begin(),a.end());
     const auto id=eventIdentity(r);

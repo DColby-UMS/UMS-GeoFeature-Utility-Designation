@@ -2639,7 +2639,7 @@ ApplicationWindow {
           color: qfieldSettings.designationArmed ? "#84cc43" : "white"
           font: QfTheme.strongFont
           elide: Text.ElideRight
-          text: qfieldSettings.designationArmed ? qsTr("Line %1 · %2 vertices").arg(qfieldSettings.designationLineId).arg(qfieldSettings.designationLinePointCount) :
+          text: qfieldSettings.designationCheckingIn ? qsTr("Check-in armed · press receiver log") : qfieldSettings.designationArmed ? qsTr("Line %1 · %2 vertices").arg(qfieldSettings.designationLineId).arg(qfieldSettings.designationLinePointCount) :
             qfieldSettings.designationConnecting ? qsTr("Connecting…") :
             qfieldSettings.designationConnected ? qsTr("Designation · ready") : qsTr("Designation · disconnected")
         }
@@ -2651,6 +2651,15 @@ ApplicationWindow {
           font: QfTheme.defaultFont
           wrapMode: Text.WordWrap
           text: qsTr("%1 unknown depth (ground Z)").arg(qfieldSettings.designationLineUnknownDepthCount)
+        }
+        Text {
+          width: parent.width
+          visible: qfieldSettings.designationArmed && qfieldSettings.designationLineSkippedCount > 0
+          horizontalAlignment: Text.AlignHCenter
+          color: "#ffce73"
+          font: QfTheme.defaultFont
+          wrapMode: Text.WordWrap
+          text: qsTr("%1 skipped logs / packet groups — review gaps").arg(qfieldSettings.designationLineSkippedCount)
         }
         Switch {
           width: parent.width
@@ -2696,7 +2705,7 @@ ApplicationWindow {
           height: 44
           enabled: !qfieldSettings.designationConnecting &&
                    (!qfieldSettings.designationCanToggle || qfieldSettings.designationArmed || qfieldSettings.designationUtilityType !== "")
-          text: qfieldSettings.designationArmed ? qsTr("Stop Line") :
+          text: qfieldSettings.designationCheckingIn ? qsTr("Cancel Check-in") : qfieldSettings.designationArmed ? qsTr("Stop Line") :
                 qfieldSettings.designationCanToggle ? qsTr("Start Line") : qsTr("Designation settings")
           Accessible.name: text
           onClicked: {
@@ -2708,15 +2717,71 @@ ApplicationWindow {
             }
           }
         }
+        Button {
+          width: parent.width
+          height: 44
+          visible: qfieldSettings.designationConnected && !qfieldSettings.designationArmed
+          enabled: qfieldSettings.designationCanToggle
+          text: qsTr("Check-in")
+          onClicked: designationCheckinDialog.open()
+        }
         Text {
           width: parent.width
-          visible: !qfieldSettings.designationArmed && qfieldSettings.designationStatus.length > 0
+          visible: (!qfieldSettings.designationArmed || qfieldSettings.designationCheckingIn) && qfieldSettings.designationStatus.length > 0
           color: "#d7d7d7"
           text: qfieldSettings.designationStatus
           wrapMode: Text.WordWrap
           maximumLineCount: 3
           elide: Text.ElideRight
           horizontalAlignment: Text.AlignHCenter
+        }
+      }
+    }
+
+    Dialog {
+      id: designationCheckinDialog
+      parent: Overlay.overlay
+      anchors.centerIn: parent
+      width: Math.min(parent.width - 24, 420)
+      modal: true
+      title: qsTr("Survey Control Check-in")
+      standardButtons: Dialog.Ok | Dialog.Cancel
+      onOpened: {
+        designationControlPick.model = qfieldSettings.designationControlNames();
+        designationControlPick.currentIndex = -1;
+        designationFootPick.currentIndex = -1;
+      }
+      onAccepted: {
+        if (designationControlPick.currentIndex < 0 || designationFootPick.currentIndex < 0) {
+          displayToast(qsTr("Select a unique control point and confirm its elevation units"));
+          return;
+        }
+        qfieldSettings.beginDesignationCheckin(designationControlPick.currentText, designationFootPick.currentText);
+        displayToast(qfieldSettings.designationStatus);
+      }
+      contentItem: Column {
+        spacing: 10
+        Label {
+          width: parent.width
+          wrapMode: Text.WordWrap
+          text: designationControlPick.count === 0 ? qsTr("No unique Survey Control / Point Name values found in the project.") :
+            qsTr("Select the known control. Confirm its Elevation field is NAVD88 in the selected feet.")
+        }
+        ComboBox {
+          id: designationControlPick
+          width: parent.width
+          displayText: currentIndex < 0 ? qsTr("Select Point Name") : currentText
+        }
+        ComboBox {
+          id: designationFootPick
+          width: parent.width
+          model: ["US survey foot", "International foot"]
+          displayText: currentIndex < 0 ? qsTr("Select control elevation units") : currentText
+        }
+        Label {
+          width: parent.width
+          wrapMode: Text.WordWrap
+          text: qsTr("Place the active positioning receiver over the control. Press the Vivax log button once after arming. Check-in stores ground elevation and XY offset, not a utility depth or line.")
         }
       }
     }
