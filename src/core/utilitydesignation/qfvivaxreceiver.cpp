@@ -45,9 +45,13 @@ namespace {
 QString utcNow() { return QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs); }
 QString normalizedCrs(QString s) {
   s=s.trimmed();
-  bool number=false; s.toUInt(&number);
-  if(number) s=QStringLiteral("EPSG:")+s;
-  return s;
+  // Accept the settings example "EPSG: 6318" as well as EPSG:6318
+  // and a bare numeric code; preserve other valid CRS representations.
+  const QString candidate=s.startsWith(QStringLiteral("EPSG:"),Qt::CaseInsensitive)
+    ?s.mid(5).trimmed():s;
+  bool number=false;
+  const auto code=candidate.toUInt(&number);
+  return number?QStringLiteral("EPSG:")+QString::number(code):s;
 }
 QString compactJson(const QJsonObject &o) { return QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)); }
 QVariant attributeValue(const vivax::Value &value) {
@@ -300,7 +304,7 @@ QStringList QfVivaxReceiver::surveyControlNames() const
   return names;
 }
 void QfVivaxReceiver::startLine(const QString &sourceCrs,const QString &verticalReference,
-                                const QString &antennaOffset,const QString &tiltOffset,const QString &grid,bool gridConfirmed,bool altitudeConfirmed,const QString &utility,
+                                const QString &antennaOffset,const QString &tiltOffset,const QString &grid,bool reconstructEllipsoid,bool gridConfirmed,bool altitudeConfirmed,const QString &utility,
                                 bool preferQFieldGps,bool externalConfirmed,QObject *positioning,const QString &deviceName,
                                 const QString &controlName,const QString &footUnit)
 {
@@ -423,7 +427,7 @@ void QfVivaxReceiver::startLine(const QString &sourceCrs,const QString &vertical
   mPointLayer=points; mLineLayer=lines; mUtility=utility;
   mVerticalReference=verticalReference.trimmed(); mGeoidGrid=grid; mGeoidPath=gridPath; mAntennaOffset=offset; mTiltOffset=tiltOk?std::optional<double>(tilt):std::nullopt;
   mLineStarted=utcNow(); mLinePointCount=0; mLineUnknownDepthCount=0; mLineFallbackCount=0; mLineSkippedCount=0;
-  mPreferQFieldGps=preferQFieldGps;
+  mPreferQFieldGps=preferQFieldGps; mReconstructEllipsoid=reconstructEllipsoid;
   mQFieldPositioning=positioning;
   mExternalDeviceId=externalId;
   mExternalDeviceName=deviceName;
@@ -804,6 +808,18 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
   int quality=0;
   QString packetType;
   double offset=mAntennaOffset;
+  // Compute the native height even when separate QField GNSS drives geometry.
+  // A native height/offset is paired by the exact same GPS3 or TLT3 packet.
+  std::optional<vivax::ReceiverPosition> nativePosition;
+  std::optional<double> nativeGeoid, nativeEllipsoid;
+  QString nativePacket, nativeHeightError;
+  const QString heightMode=mReconstructEllipsoid?QStringLiteral("altitude_plus_reported_geoid"):QStringLiteral("altitude_already_ellipsoid");
+  try {
+    nativePosition=vivax::receiverPosition(record.attributes);
+    nativePacket=nativePosition->prefix=="tilt_"?QStringLiteral("TLT3"):QStringLiteral("GPS3");
+    nativeGeoid=vivax::reportedGeoid(record.attributes,*nativePosition);
+    nativeEllipsoid=vivax::receiverEllipsoidHeight(nativePosition->position.alt,nativeGeoid,mReconstructEllipsoid);
+  } catch(const std::exception &e) { nativeHeightError=QString::fromUtf8(e.what()); }
   if(external) {
     packetType=QStringLiteral("QField GPS");
     const auto &fix=*event.survey.fix;
@@ -814,18 +830,14 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
     if(fix.vacc) verticalAccuracy=*fix.vacc;
     usedAntennaHeight=fix.imuCorrected?QVariant():QVariant(fix.antennaHeight);
   } else {
-    try {
-      const auto selectedPosition=vivax::receiverPosition(record.attributes);
-      p=selectedPosition.position; quality=selectedPosition.quality;
-      const bool tilt=selectedPosition.prefix=="tilt_";
-      packetType=tilt?QStringLiteral("TLT3"):QStringLiteral("GPS3");
-      if(tilt&&!mTiltOffset) return skip(QStringLiteral("TLT3 received; verify and enter its antenna-to-ground correction in settings before using TLT3 coordinates"));
-      offset=tilt?*mTiltOffset:mAntennaOffset;
-      usedAntennaHeight=offset;
-
-    } catch(const std::exception &e) {
-      return skip(fallback?QStringLiteral("QField GPS unavailable (%1); Vivax fallback invalid: %2").arg(fallbackReason,QString::fromUtf8(e.what())):QString::fromUtf8(e.what()));
-    }
+    if(!nativePosition||!nativeEllipsoid)
+      return skip(fallback?QStringLiteral("QField GPS unavailable (%1); Vivax fallback invalid: %2").arg(fallbackReason,nativeHeightError):nativeHeightError);
+    p=nativePosition->position; quality=nativePosition->quality;
+    const bool tilt=nativePosition->prefix=="tilt_";
+    packetType=nativePacket;
+    if(tilt&&!mTiltOffset) return skip(QStringLiteral("TLT3 received; verify and enter its antenna-to-ground correction in settings before using TLT3 coordinates"));
+    offset=tilt?*mTiltOffset:mAntennaOffset;
+    usedAntennaHeight=offset;
   }
   QgsCoordinateReferenceSystem source(actualCrs);
   if(!source.isValid() || !source.isGeographic() || !layer->crs().isValid()) return fail(QStringLiteral("Valid geographic source and target CRS required"));
@@ -838,9 +850,27 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
     try {
       GeoidRaster raster(mGeoidPath,source);
       geoidUndulation=raster.sample(p.lon,p.lat);
-      p.alt=vivax::orthometricHeight(p.alt,*geoidUndulation);
+      p.alt=vivax::orthometricHeight(*nativeEllipsoid,*geoidUndulation);
     } catch(const std::exception &e) { return skip(QStringLiteral("Geoid correction not applied: %1").arg(QString::fromUtf8(e.what()))); }
   }
+  // With no selected grid preserve the receiver's as-reported Z. Do not
+  // silently declare it NAVD88; the operator must verify the output datum.
+  // The reconstructed ellipsoid remains available for audit in either case.
+  const QString verticalMethod=external?QStringLiteral("qfield_already_corrected"):
+    geoidUndulation?(mReconstructEllipsoid?QStringLiteral("reconstructed_ellipsoid_minus_geoid_undulation"):
+      QStringLiteral("ellipsoid_minus_geoid_undulation")):QStringLiteral("receiver_as_reported");
+  const QVariantMap heightFields{
+    {"vivax_ellipsoid_m",nativeEllipsoid?QVariant(*nativeEllipsoid):QVariant()},
+    {"vivax_height_mode",heightMode},
+    {"vivax_height_packet",nativePacket.isEmpty()?QVariant():QVariant(nativePacket)}};
+  const auto addHeightContext=[&](QJsonObject &context) {
+    context.insert("vivax_raw_altitude_m",nativePosition?QJsonValue(nativePosition->position.alt):QJsonValue(QJsonValue::Null));
+    context.insert("vivax_reported_geoid_m",nativeGeoid?QJsonValue(*nativeGeoid):QJsonValue(QJsonValue::Null));
+    context.insert("vivax_ellipsoid_m",nativeEllipsoid?QJsonValue(*nativeEllipsoid):QJsonValue(QJsonValue::Null));
+    context.insert("vivax_height_mode",heightMode);
+    context.insert("vivax_height_packet",nativePacket);
+    context.insert("vivax_height_error",nativeHeightError);
+  };
   const auto vertical=vivax::estimateElevation(p.alt,external?0.0:offset,depth);
   unknownDepth=vertical.unknownDepth;
   invalidDepth=!vertical.geometryElevation().has_value();
@@ -870,7 +900,8 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
        {"ground_m",vertical.ground},{"control_crs",mControlCrs.authid()},
        {"control_x",mControlPoint.x()},{"control_y",mControlPoint.y()},
        {"position_lon",p.lon},{"position_lat",p.lat},{"fallback_reason",fallbackReason},
-       {"vertical_method",external?"qfield_already_corrected":geoidUndulation?"ellipsoid_minus_geoid_undulation":"receiver_as_reported"}};
+       {"vertical_method",verticalMethod}};
+    addHeightContext(context);
     if(external) {
       const auto &fix=*event.survey.fix;
       context.insert("external_device",QString::fromStdString(fix.deviceName));
@@ -896,7 +927,15 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
       if(index<0) return fail(QStringLiteral("Survey Check-ins schema changed"));
       attrs.insert(index,i.value());
     }
+    for(auto i=heightFields.constBegin();i!=heightFields.constEnd();++i) {
+      const int index=layer->fields().indexFromName(i.key());
+      if(index>=0) attrs.insert(index,i.value());
+    }
     auto f=QgsVectorLayerUtils::createFeature(layer,QgsGeometry(new QgsPoint(xy.x(),xy.y(),vertical.ground)),attrs);
+    for(auto i=heightFields.constBegin();i!=heightFields.constEnd();++i) {
+      const int index=layer->fields().indexFromName(i.key());
+      if(index>=0) f.setAttribute(index,i.value());
+    }
     if(!layer->startEditing()) return fail(QStringLiteral("Cannot start check-in editing"));
     if(!layer->addFeature(f)||!layer->commitChanges()) {
       const auto error=layer->commitErrors().join("; "); layer->rollBack();
@@ -934,13 +973,14 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
       {"vertical_reference",mVerticalReference},{"position_source",positionSource},
       {"vertical_input_m",rawAltitude},{"vertical_grid",external?QString():mGeoidGrid},
       {"geoid_undulation_m",geoidUndulation?QJsonValue(*geoidUndulation):QJsonValue(QJsonValue::Null)},
-      {"vertical_method",external?"qfield_already_corrected":geoidUndulation?"ellipsoid_minus_geoid_undulation":"receiver_as_reported"},
+      {"vertical_method",verticalMethod},
       {"preferred_position_source",mPreferQFieldGps?"QField GPS":"Vivax"},
       {"position_packet",packetType},{"vivax_packets",record.attributes.count("gps_date")?(record.attributes.count("tilt_date")?"GPS3+TLT3":"GPS3"):"TLT3"},{"skipped_before",mLineSkippedCount},{"position_fix",quality},{"position_lon",p.lon},{"position_lat",p.lat},{"position_crs",actualCrs},
       {"vivax_gps_source_crs",mSourceCrs},{"vivax_antenna_offset_m",mAntennaOffset},{"vivax_tlt3_offset_m",mTiltOffset?QJsonValue(*mTiltOffset):QJsonValue(QJsonValue::Null)},
       {"z_method",unknownDepth?"ground_elevation_placeholder_unknown_depth":invalidDepth?"no_geometry_invalid_depth":
         external?QStringLiteral("qfield_survey_ground_z_minus_em_depth"):packetType.toLower()+QStringLiteral("_minus_verified_offset_minus_em_depth")},
       {"depth_reference",unknownDepth?"unknown":invalidDepth?"invalid":"estimated_em_field_center"}};
+  addHeightContext(context);
   if(fallback) context.insert("position_fallback_reason",fallbackReason);
   if(external) {
     const auto &fix=*event.survey.fix;
@@ -961,11 +1001,12 @@ bool QfVivaxReceiver::write(const vivax::LineEvent &event, bool &created, bool &
     attrs.insert(index,i.value());
   }
   // New, optional GIS columns; the required context_json always stores provenance.
-  const QVariantMap provenance{{"vertical_reference",mVerticalReference},{"vertical_grid",external?QVariant():QVariant(mGeoidGrid)},
+  QVariantMap provenance{{"vertical_reference",mVerticalReference},{"vertical_grid",external?QVariant():QVariant(mGeoidGrid)},
       {"geoid_undulation_m",geoidUndulation?QVariant(*geoidUndulation):QVariant()},
       {"position_packet",packetType},{"position_source",positionSource},{"position_fix",quality},
       {"position_utc",positionTime},{"position_hacc_m",horizontalAccuracy},{"position_vacc_m",verticalAccuracy},
       {"position_fallback_reason",fallback?QVariant(fallbackReason):QVariant()}};
+  for(auto i=heightFields.constBegin();i!=heightFields.constEnd();++i) provenance.insert(i.key(),i.value());
   for(auto i=provenance.constBegin();i!=provenance.constEnd();++i) {
     const int idx=layer->fields().indexFromName(i.key());
     if(idx>=0) attrs.insert(idx,i.value());

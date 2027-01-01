@@ -29,6 +29,17 @@ inline double bilinearUndulation(double x,double y,double a,double b,double c,do
   if(std::abs(n)>200) throw std::invalid_argument("Geoid undulation outside expected metre range");
   return n;
 }
+// The signed receiver undulation is N=h-H, in metres. Never guess a
+// missing offset or discard its sign. The mode is explicitly user-confirmed.
+inline double receiverEllipsoidHeight(double altitude,std::optional<double> reportedUndulation,bool reconstruct) {
+  if(!std::isfinite(altitude)) throw std::invalid_argument("Invalid Vivax altitude");
+  if(!reconstruct) return altitude;
+  if(!reportedUndulation||!std::isfinite(*reportedUndulation)||std::abs(*reportedUndulation)>200)
+    throw std::invalid_argument("Valid signed Vivax geoid offset required to reconstruct ellipsoid height");
+  const double h=altitude+*reportedUndulation;
+  if(!std::isfinite(h)) throw std::invalid_argument("Invalid reconstructed ellipsoid height");
+  return h;
+}
 inline double orthometricHeight(double ellipsoid,double undulation) {
   if(!std::isfinite(ellipsoid)||!std::isfinite(undulation))
     throw std::invalid_argument("Invalid vertical reference");

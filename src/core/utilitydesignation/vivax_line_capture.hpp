@@ -1,5 +1,6 @@
 #pragma once
 #include "vivax_capture.hpp"
+#include "vivax_geoid.hpp"
 #include "vivax_telemetry.hpp"
 #include <deque>
 #include <tuple>
@@ -85,6 +86,12 @@ inline ReceiverPosition receiverPosition(const Attributes &a) {
     } catch(const std::exception &) {}
   }
   throw std::invalid_argument("No valid measured GPS3 or TLT3 position (fix 1-5)");
+}
+inline std::optional<double> reportedGeoid(const Attributes &a,const ReceiverPosition &r) {
+  const auto it=a.find(r.prefix+"geoid_m");
+  if(it==a.end()) return std::nullopt;
+  const auto *n=std::get_if<double>(&it->second);
+  return n&&std::isfinite(*n)?std::optional<double>(*n):std::nullopt;
 }
 // LOC3 has no timestamp. Pair it with GPS3 OR TLT3 by receiver/log number
 // within a short window, then deduplicate by the native position date/time.

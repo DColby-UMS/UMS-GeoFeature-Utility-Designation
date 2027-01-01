@@ -56,7 +56,7 @@ ApplicationWindow {
 
   // Visible branding only; keep QField's internal application name and settings namespace.
   readonly property string geofeatureDisplayName: "UMS GeoFeature Mobile"
-  readonly property string geofeatureRelease: "Beta_v1.0"
+  readonly property string geofeatureRelease: "Beta_v1.5"
 
   // Retain the full startup artwork until QField is ready and the user has
   // had three seconds to see it in the foreground. A tap can dismiss it

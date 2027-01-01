@@ -25,7 +25,7 @@ public:
   Q_INVOKABLE void connectReceiver(const QString &address);
   Q_INVOKABLE void disconnectReceiver();
   Q_INVOKABLE void startLine(const QString &sourceCrs, const QString &verticalReference,
-                              const QString &antennaOffset, const QString &tiltOffset, const QString &grid, bool gridConfirmed, bool altitudeConfirmed, const QString &utility,
+                              const QString &antennaOffset, const QString &tiltOffset, const QString &grid, bool reconstructEllipsoid, bool gridConfirmed, bool altitudeConfirmed, const QString &utility,
                               bool preferQFieldGps, bool externalConfirmed, QObject *positioning, const QString &deviceName,
                               const QString &controlName, const QString &footUnit);
   Q_INVOKABLE QStringList surveyControlNames() const;
@@ -103,7 +103,7 @@ private:
   double mAntennaOffset=0.0;
   std::optional<double> mTiltOffset;
 
-  bool mPreferQFieldGps=false;
+  bool mPreferQFieldGps=false, mReconstructEllipsoid=true;
   QPointer<QObject> mQFieldPositioning;
   QString mExternalDeviceId,mExternalDeviceName,mExternalConfiguration;
   vivax::SurveySnapshot snapshotSurveyPosition() const;

@@ -47,7 +47,7 @@ Page {
       designationPanel.receiver.stopLine();
     else if (designationUtilityType !== "")
       designationPanel.receiver.startLine(designationCrs.text, designationVerticalReference.text,
-        designationAntennaHeight.text, designationTiltHeight.text, designationGeoid.currentIndex > 0 ? designationGeoid.currentText : "", designationGeoidConfirmed.checked, designationAltitude.checked, designationUtilityType,
+        designationAntennaHeight.text, designationTiltHeight.text, designationGeoid.currentIndex > 0 ? designationGeoid.currentText : "", designationVivaxHeightMode.currentIndex === 0, designationGeoidConfirmed.checked, designationAltitude.checked, designationUtilityType,
         designationUseQFieldGps, designationExternalConfirmed.checked, positionSource, positioningSettings.positioningDeviceName, "", "");
   }
 
@@ -61,7 +61,7 @@ Page {
     designationPanel.receiver.startLine(designationCrs.text, designationVerticalReference.text,
       designationAntennaHeight.text, designationTiltHeight.text,
       designationGeoid.currentIndex > 0 ? designationGeoid.currentText : "",
-      designationGeoidConfirmed.checked, designationAltitude.checked, "",
+      designationVivaxHeightMode.currentIndex === 0, designationGeoidConfirmed.checked, designationAltitude.checked, "",
       designationUseQFieldGps, designationExternalConfirmed.checked, positionSource,
       positioningSettings.positioningDeviceName, controlName, footUnit);
   }
@@ -2435,7 +2435,7 @@ Page {
                 width: designationCaptureScroll.availableWidth
                 spacing: 10
                 Label {
-                  text: qsTr("Vivax vLoc3-RTK Pro · Beta v1.0")
+                  text: qsTr("Vivax vLoc3-RTK Pro · Beta v1.5")
                   font.bold: true
                   Layout.fillWidth: true
                 }
@@ -2583,7 +2583,7 @@ Page {
                 TextField {
                   id: designationCrs
                   onTextEdited: { designationAltitude.checked = false; designationGeoidConfirmed.checked = false; designationExternalConfirmed.checked = false; }
-                  placeholderText: qsTr("Verify receiver datum; GEOID18 requires EPSG:6318 or 6319")
+                  placeholderText: qsTr("e.g. EPSG: 6318")
                   Layout.fillWidth: true
                   enabled: !!designationPanel.receiver && !designationPanel.armed
                   inputMethodHints: Qt.ImhNoPredictiveText
@@ -2598,6 +2598,24 @@ Page {
                   placeholderText: qsTr("e.g. NAVD88 or verified ellipsoid reference")
                   enabled: !!designationPanel.receiver && !designationPanel.armed
                   Layout.fillWidth: true
+                }
+                Label {
+                  text: qsTr("Vivax altitude input")
+                  Layout.fillWidth: true
+                }
+                ComboBox {
+                  id: designationVivaxHeightMode
+                  Layout.fillWidth: true
+                  enabled: !!designationPanel.receiver && !designationPanel.armed
+                  model: [qsTr("Altitude + receiver geoid offset (default)"), qsTr("Altitude already ellipsoidal")]
+                  currentIndex: 0
+                  onActivated: { designationAltitude.checked = false; designationGeoidConfirmed.checked = false; designationExternalConfirmed.checked = false; }
+                }
+                Label {
+                  Layout.fillWidth: true
+                  wrapMode: Text.WordWrap
+                  text: designationVivaxHeightMode.currentIndex === 0 ? qsTr("Reconstruct ellipsoid height: altitude + signed receiver geoid offset. Confirm the receiver altitude is orthometric and the offset is h−H (metres).") : qsTr("Use the unmodified altitude as ellipsoid height only if the receiver already reports ellipsoidal height.")
+                  color: QfTheme.secondaryTextColor
                 }
                 Label {
                   text: qsTr("Vivax vertical correction")
@@ -2632,7 +2650,7 @@ Page {
                   Layout.fillWidth: true
                   wrapMode: Text.WordWrap
                   visible: designationGeoid.currentText === "us_noaa_g2018u0.tif"
-                  text: qsTr("GEOID18 (CONUS): verified NAD83(2011) ellipsoid height to NAVD88. Do not apply to already corrected heights.")
+                  text: qsTr("GEOID18 (CONUS): converts verified NAD83(2011) ellipsoid height (reconstructed when selected) to NAVD88. Without a grid the reported altitude is used for Z; ellipsoid height is still recorded.")
                 }
                 RowLayout {
                   Layout.fillWidth: true
@@ -2644,7 +2662,7 @@ Page {
                   Label {
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
-                    text: qsTr("Verified raw Vivax heights are ellipsoidal in the grid frame, band 1 contains h−H in metres, and the grid produces the stated output datum. QField GPS keeps its own correction.")
+                    text: qsTr("Verified the chosen Vivax input mode produces ellipsoid height in the grid frame, band 1 contains h−H in metres, and the grid produces the stated output datum. QField GPS keeps its own correction.")
                   }
                 }
                 Label {
@@ -2687,7 +2705,7 @@ Page {
                   }
                   Label {
                     Layout.fillWidth: true
-                    text: qsTr("Confirmed Vivax GPS3 and any configured TLT3 altitude, offsets, ground contact and matching project vertical reference in metres (also required for fallback). Z estimates EM field center, not verified pipe top/invert.")
+                    text: qsTr("Confirmed Vivax GPS3 and any configured TLT3 altitude input mode, offsets, ground contact and matching output vertical reference in metres (also required for fallback). Without a selected grid, the as-reported datum must match the output reference. Z estimates EM field center, not verified pipe top/invert.")
                     wrapMode: Text.WordWrap
                   }
                 }
